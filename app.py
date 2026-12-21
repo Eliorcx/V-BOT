@@ -1,5 +1,6 @@
 import os
 import logging
+from contextlib import contextmanager
 from datetime import datetime, timedelta, date
 from decimal import Decimal, InvalidOperation
 
@@ -44,8 +45,35 @@ CHANNELS = ["@Elior_updates"]
 def connect():
     return psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor)
 
+@contextmanager
+def db():
+    """Commit/rollback and always close PostgreSQL connections."""
+    conn = connect()
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
+
+def format_content(value):
+    """Give every non-empty content line its own visibly separated paragraph.
+
+    This affects message content inside menus only; it does not alter the main
+    reply-keyboard layout or inline button arrangement.
+    """
+    if not isinstance(value, str) or "\n" not in value:
+        return value
+    lines = [line.strip() for line in value.splitlines() if line.strip()]
+    return "\n\n".join(lines)
+
 def api(method, payload=None):
     try:
+        payload = dict(payload or {})
+        # Telegram messages and photo captions use the same readable spacing.
+        if method in ("sendMessage", "sendPhoto"):
+            for field in ("text", "caption"):
+                if field in payload:
+                    payload[field] = format_content(payload[field])
         r = requests.post(f"{BOT_API}/{method}", json=payload or {}, timeout=12)
         data = r.json()
         if not data.get("ok"):
@@ -151,7 +179,7 @@ def init_db():
         user_id BIGINT NOT NULL, created TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
     """
-    with connect() as c:
+    with db() as c:
         with c.cursor() as cur:
             cur.execute(sql)
             cur.execute("""
@@ -169,7 +197,7 @@ def init_db():
             cur.execute("INSERT INTO settings(key,value) VALUES('daily_bonus','0') ON CONFLICT(key) DO NOTHING")
 
 def set_state(uid, state, data=""):
-    with connect() as c:
+    with db() as c:
         with c.cursor() as cur:
             cur.execute("""
                 INSERT INTO states(user_id,state,data) VALUES(%s,%s,%s)
@@ -177,7 +205,7 @@ def set_state(uid, state, data=""):
             """, (uid, state, str(data)))
 
 def get_state(uid):
-    with connect() as c:
+    with db() as c:
         with c.cursor() as cur:
             cur.execute("SELECT state,data FROM states WHERE user_id=%s", (uid,))
             return cur.fetchone() or {"state": "", "data": ""}
@@ -200,7 +228,7 @@ def register(tg_user, start_arg=""):
         except ValueError:
             pass
     created = False
-    with connect() as c:
+    with db() as c:
         with c.cursor() as cur:
             cur.execute("SELECT id FROM users WHERE id=%s", (uid,))
             exists = cur.fetchone()
@@ -243,7 +271,7 @@ def ask_to_join(chat):
     send(chat, "🔒 Join the required channel, then tap Check membership.", inline(rows))
 
 def get_user(uid):
-    with connect() as c:
+    with db() as c:
         with c.cursor() as cur:
             cur.execute("SELECT * FROM users WHERE id=%s", (uid,))
             return cur.fetchone()
@@ -271,7 +299,7 @@ def show_profile(chat, uid):
 
 def show_earnings(chat, uid):
     """Build earnings from the transaction ledger so old balances/counters remain visible."""
-    with connect() as c:
+    with db() as c:
         with c.cursor() as cur:
             cur.execute("SELECT balance,total_task_rewards FROM users WHERE id=%s", (uid,))
             u = cur.fetchone()
@@ -323,7 +351,7 @@ def show_vips(chat):
     send(chat, "\n".join(lines), inline(rows))
 
 def show_tasks(chat, uid):
-    with connect() as c:
+    with db() as c:
         with c.cursor() as cur:
             cur.execute("""
                 SELECT COUNT(*) AS n FROM task_submissions
@@ -358,8 +386,17 @@ def start_deposit(chat, uid):
 def start_payout(chat, uid):
     u = get_user(uid)
     if not u or u["balance"] < MIN_WITHDRAWAL:
-        send(chat, f"❌ Insufficient funds.\nMinimum payout is ₦{MIN_WITHDRAWAL:,}.\n"
-                   f"Your available balance: ₦{(u['balance'] if u else 0):,}")
+        send(chat, f"❌ INSUFFICIENT FUNDS\n\nMinimum payout: ₦{MIN_WITHDRAWAL:,}\n\n"
+                   f"Available balance: ₦{(u['balance'] if u else 0):,}")
+        return
+    with db() as c:
+        with c.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS n FROM payouts WHERE user_id=%s AND status IN ('pending','paid')", (uid,))
+            previous_requests = cur.fetchone()["n"]
+            cur.execute("SELECT COUNT(*) AS n FROM users WHERE referrer=%s", (uid,))
+            invite_count = cur.fetchone()["n"]
+    if previous_requests > 0 and invite_count < 3:
+        send(chat, f"👥 REFERRAL REQUIREMENT\n\nYou need 3 invited members before requesting another payout.\n\nYour current invites: {invite_count}/3")
         return
     set_state(uid, "payout_amount")
     send(chat, f"💸 𝗙𝗨𝗡𝗗 𝗣𝗔𝗬𝗢𝗨𝗧\n━━━━━━━━━━━━━━━━━━\n"
@@ -368,7 +405,7 @@ def start_payout(chat, uid):
                "Enter the amount you want to withdraw. Type /cancel to stop.")
 
 def show_transactions(chat, uid):
-    with connect() as c:
+    with db() as c:
         with c.cursor() as cur:
             cur.execute("SELECT * FROM transactions WHERE user_id=%s ORDER BY id DESC LIMIT 20", (uid,))
             rows = cur.fetchall()
@@ -382,7 +419,7 @@ def show_transactions(chat, uid):
 
 def submit_task_photo(message, uid, chat):
     photo_id = message["photo"][-1]["file_id"]
-    with connect() as c:
+    with db() as c:
         with c.cursor() as cur:
             cur.execute("""
                 SELECT id,task_id FROM task_submissions
@@ -432,7 +469,7 @@ def handle_text(message):
 
     if uid == ADMIN_ID and message.get("reply_to_message"):
         replied_id = message["reply_to_message"].get("message_id")
-        with connect() as c:
+        with db() as c:
             with c.cursor() as cur:
                 cur.execute("SELECT user_id FROM support_messages WHERE admin_message_id=%s", (replied_id,))
                 ticket = cur.fetchone()
@@ -481,7 +518,7 @@ def handle_text(message):
         claim_bonus(chat, uid)
     elif text == "👥 Refer & Earn":
         me = api("getMe").get("result", {}).get("username", "")
-        with connect() as c:
+        with db() as c:
             with c.cursor() as cur:
                 cur.execute("SELECT COUNT(*) AS n FROM users WHERE referrer=%s", (uid,))
                 count = cur.fetchone()["n"]
@@ -541,7 +578,7 @@ def handle_user_state(message, state):
             return
         amount = int(state["data"])
         photo = message["photo"][-1]["file_id"]
-        with connect() as c:
+        with db() as c:
             with c.cursor() as cur:
                 cur.execute("INSERT INTO deposits(user_id,amount,receipt_photo) VALUES(%s,%s,%s) RETURNING id",
                             (uid, amount, photo))
@@ -589,7 +626,7 @@ def handle_user_state(message, state):
         if forwarded.get("ok"):
             admin_mid = forwarded.get("result", {}).get("message_id")
             if admin_mid:
-                with connect() as c:
+                with db() as c:
                     with c.cursor() as cur:
                         cur.execute("INSERT INTO support_messages(admin_message_id,user_id) VALUES(%s,%s) ON CONFLICT(admin_message_id) DO NOTHING", (admin_mid, uid))
             send(chat, "✅ Message sent to support. You can send another message anytime.")
@@ -608,7 +645,7 @@ def parse_amount(value):
         return None
 
 def bonus_status(uid):
-    with connect() as c:
+    with db() as c:
         with c.cursor() as cur:
             cur.execute("SELECT created FROM transactions WHERE user_id=%s AND kind='daily_bonus' ORDER BY created DESC LIMIT 1", (uid,))
             row = cur.fetchone()
@@ -623,7 +660,7 @@ def bonus_status(uid):
     return "🎁 Your daily bonus is ready to claim!"
 
 def claim_bonus(chat, uid):
-    with connect() as c:
+    with db() as c:
         with c.cursor() as cur:
             cur.execute("SELECT value FROM settings WHERE key='daily_bonus'")
             bonus = int(cur.fetchone()["value"])
@@ -643,7 +680,7 @@ def handle_callback(q):
     data = q.get("data", "")
     uid = q["from"]["id"]
     chat = q["message"]["chat"]["id"]
-    answer_callback(q["id"])
+    answer_callback(q["id"], "Opening…")
     if data == "check_membership":
         if member_check(uid):
             send(chat, "✅ Membership verified. Welcome!", home_keyboard())
@@ -679,7 +716,7 @@ def handle_callback(q):
         return
     if data.startswith("task_"):
         task_id = int(data.split("_", 1)[1])
-        with connect() as c:
+        with db() as c:
             with c.cursor() as cur:
                 cur.execute("SELECT COUNT(*) AS n FROM task_submissions WHERE user_id=%s AND created::date=CURRENT_DATE",
                             (uid,))
@@ -706,7 +743,7 @@ def handle_callback(q):
         state = get_state(uid)
         if state["state"] != "settings_account_method": return
         name, number = state["data"].split("|", 1)
-        with connect() as c:
+        with db() as c:
             with c.cursor() as cur:
                 cur.execute("UPDATE users SET payout_method=%s,account_name=%s,account_number=%s WHERE id=%s", (method,name,number,uid))
         clear_state(uid)
@@ -720,7 +757,7 @@ def handle_callback(q):
             return
         amount, name, number = state["data"].split("|", 2)
         amount = int(amount)
-        with connect() as c:
+        with db() as c:
             with c.cursor() as cur:
                 cur.execute("SELECT balance FROM users WHERE id=%s FOR UPDATE", (uid,))
                 user = cur.fetchone()
@@ -753,7 +790,7 @@ def buy_plan(chat, uid, key):
     if not plan or key == "free":
         send(chat, "⚠️ Please choose a valid VIP plan.")
         return
-    with connect() as c:
+    with db() as c:
         with c.cursor() as cur:
             # Conditional UPDATE prevents two rapid taps from spending the same balance.
             cur.execute("""
@@ -793,7 +830,7 @@ def buy_plan(chat, uid, key):
 def admin_callback(data, chat):
     if data.startswith("approve_"):
         sid = int(data.split("_")[1])
-        with connect() as c:
+        with db() as c:
             with c.cursor() as cur:
                 cur.execute("SELECT * FROM task_submissions WHERE id=%s AND status='pending' FOR UPDATE", (sid,))
                 s = cur.fetchone()
@@ -812,7 +849,7 @@ def admin_callback(data, chat):
         send(chat, f"Send the rejection reason for task proof #{sid}.")
     elif data.startswith("depapprove_"):
         did = int(data.split("_")[1])
-        with connect() as c:
+        with db() as c:
             with c.cursor() as cur:
                 cur.execute("SELECT * FROM deposits WHERE id=%s AND status='pending' FOR UPDATE", (did,))
                 d = cur.fetchone()
@@ -850,7 +887,7 @@ def handle_admin_state(message):
     sid = int(state["data"]) if state["data"].isdigit() else 0
     kind = state["state"]
     if kind == "reject_task":
-        with connect() as c:
+        with db() as c:
             with c.cursor() as cur:
                 cur.execute("UPDATE task_submissions SET status='rejected',reason=%s,processed=NOW() WHERE id=%s AND status='pending' RETURNING user_id",
                             (text, sid))
@@ -859,7 +896,7 @@ def handle_admin_state(message):
             send(row["user_id"], f"❌ Task proof rejected.\nReason: {text}")
         send(chat, "Rejection processed.")
     elif kind == "reject_deposit":
-        with connect() as c:
+        with db() as c:
             with c.cursor() as cur:
                 cur.execute("UPDATE deposits SET status='rejected',reason=%s,processed=NOW() WHERE id=%s AND status='pending' RETURNING user_id",
                             (text, sid))
@@ -871,7 +908,7 @@ def handle_admin_state(message):
         if len(text) < 3:
             send(chat, "Enter a valid payment reference.")
             return True
-        with connect() as c:
+        with db() as c:
             with c.cursor() as cur:
                 cur.execute("UPDATE payouts SET status='paid',reference=%s,processed=NOW() WHERE id=%s AND status='pending' RETURNING user_id,amount",
                             (text, sid))
@@ -882,7 +919,7 @@ def handle_admin_state(message):
             send(row["user_id"], f"✅ Your payout of ₦{row['amount']:,} has been marked paid.\nReference: {text}")
         send(chat, "Payout marked paid. Only do this after confirming the transfer.")
     elif kind == "reject_payout":
-        with connect() as c:
+        with db() as c:
             with c.cursor() as cur:
                 cur.execute("UPDATE payouts SET status='rejected',reason=%s,processed=NOW() WHERE id=%s AND status='pending' RETURNING user_id,amount",
                             (text, sid))
@@ -898,7 +935,7 @@ def handle_admin_state(message):
         if len(parts) != 3 or not parts[0].strip() or not parts[1].strip():
             send(chat, "Format: Task name | Description | Link")
             return True
-        with connect() as c:
+        with db() as c:
             with c.cursor() as cur:
                 cur.execute("INSERT INTO tasks(title,description,link) VALUES(%s,%s,%s)",
                             tuple(p.strip() for p in parts))
@@ -908,12 +945,12 @@ def handle_admin_state(message):
         if amount is None or amount < 0:
             send(chat, "Enter a valid bonus amount.")
             return True
-        with connect() as c:
+        with db() as c:
             with c.cursor() as cur:
                 cur.execute("UPDATE settings SET value=%s WHERE key='daily_bonus'", (str(amount),))
         send(chat, f"✅ Daily bonus set to ₦{amount:,}. Ensure it is funded.")
     elif kind == "admin_broadcast":
-        with connect() as c:
+        with db() as c:
             with c.cursor() as cur:
                 cur.execute("SELECT id FROM users WHERE blocked=FALSE")
                 ids = [r["id"] for r in cur.fetchall()]
@@ -932,7 +969,7 @@ def handle_admin_text(message):
         set_state(ADMIN_ID, "admin_add_task")
         send(chat, "Send: Task name | Description | Link")
     elif text == "📥 Pending Proofs":
-        with connect() as c:
+        with db() as c:
             with c.cursor() as cur:
                 cur.execute("""
                     SELECT s.id,s.user_id,s.photo_id,t.title FROM task_submissions s
@@ -947,7 +984,7 @@ def handle_admin_text(message):
                 "reply_markup": inline([[{"text": "Approve", "callback_data": f"approve_{r['id']}"},
                                           {"text": "Reject", "callback_data": f"reject_{r['id']}"}]])})
     elif text == "💳 Pending Deposits":
-        with connect() as c:
+        with db() as c:
             with c.cursor() as cur:
                 cur.execute("SELECT * FROM deposits WHERE status='pending' ORDER BY id")
                 rows = cur.fetchall()
@@ -959,7 +996,7 @@ def handle_admin_text(message):
                 "reply_markup": inline([[{"text": "Verify & Credit", "callback_data": f"depapprove_{r['id']}"},
                                           {"text": "Reject", "callback_data": f"depreject_{r['id']}"}]])})
     elif text == "💸 Pending Payouts":
-        with connect() as c:
+        with db() as c:
             with c.cursor() as cur:
                 cur.execute("SELECT * FROM payouts WHERE status='pending' ORDER BY id")
                 rows = cur.fetchall()
@@ -971,7 +1008,7 @@ def handle_admin_text(message):
                  inline([[{"text": "Mark paid", "callback_data": f"paydone_{r['id']}"},
                           {"text": "Decline & refund", "callback_data": f"payreject_{r['id']}"}]]))
     elif text == "📊 Dashboard":
-        with connect() as c:
+        with db() as c:
             with c.cursor() as cur:
                 cur.execute("SELECT COUNT(*) AS n FROM users"); users = cur.fetchone()["n"]
                 cur.execute("SELECT COUNT(*) AS n FROM tasks WHERE active"); tasks = cur.fetchone()["n"]
@@ -981,7 +1018,7 @@ def handle_admin_text(message):
         send(chat, f"📊 ADMIN DASHBOARD\nUsers: {users}\nActive tasks: {tasks}\nPending deposits: {deps}\n"
                    f"Pending payouts: {pays}\nPending proofs: {proofs}", admin_keyboard())
     elif text == "👥 Users":
-        with connect() as c:
+        with db() as c:
             with c.cursor() as cur:
                 cur.execute("SELECT COUNT(*) AS n FROM users")
                 n = cur.fetchone()["n"]
