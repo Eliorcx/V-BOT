@@ -93,33 +93,24 @@ def answer_callback(query_id, text=""):
     api("answerCallbackQuery", {"callback_query_id": query_id, "text": text})
 
 def home_keyboard():
-    # One control per row keeps the Telegram menu spacious and easy to tap.
+    # Keep the original two-column Telegram main-menu layout.
     return {"keyboard": [
-        [{"text": "👤 Profile"}],
-        [{"text": "💵 My Earnings"}],
-        [{"text": "📋 Tasks"}],
-        [{"text": "💎 VIP Plans"}],
-        [{"text": "➕ Add Funds"}],
-        [{"text": "💸 Fund Payout"}],
-        [{"text": "📜 Transactions"}],
-        [{"text": "🎁 Claim Bonus"}],
-        [{"text": "👥 Refer & Earn"}],
-        [{"text": "⚙️ Account Settings"}],
+        [{"text": "👤 Profile"}, {"text": "💵 My Earnings"}],
+        [{"text": "📋 Tasks"}, {"text": "💎 VIP Plans"}],
+        [{"text": "➕ Add Funds"}, {"text": "💸 Fund Payout"}],
+        [{"text": "📜 Transactions"}, {"text": "🎁 Claim Bonus"}],
+        [{"text": "👥 Refer & Earn"}, {"text": "⚙️ Account Settings"}],
         [{"text": "🆘 Support"}]
-    ], "resize_keyboard": True, "is_persistent": True}
+    ], "resize_keyboard": True}
 
 def admin_keyboard():
     return {"keyboard": [
-        [{"text": "📊 Dashboard"}],
-        [{"text": "➕ Add Task"}],
-        [{"text": "📥 Pending Proofs"}],
-        [{"text": "💳 Pending Deposits"}],
-        [{"text": "💸 Pending Payouts"}],
-        [{"text": "👥 Users"}],
-        [{"text": "🎁 Set Daily Bonus"}],
-        [{"text": "📣 Broadcast"}],
+        [{"text": "📊 Dashboard"}, {"text": "➕ Add Task"}],
+        [{"text": "📥 Pending Proofs"}, {"text": "💳 Pending Deposits"}],
+        [{"text": "💸 Pending Payouts"}, {"text": "👥 Users"}],
+        [{"text": "🎁 Set Daily Bonus"}, {"text": "📣 Broadcast"}],
         [{"text": "🏠 Home"}]
-    ], "resize_keyboard": True, "is_persistent": True}
+    ], "resize_keyboard": True}
 
 def inline(rows):
     return {"inline_keyboard": rows}
@@ -298,38 +289,42 @@ def show_profile(chat, uid):
                f"Registered: {u['joined']:%d %b %Y}\nMembership: {plan}\nExpires: {expiry}")
 
 def show_earnings(chat, uid):
-    """Build earnings from the transaction ledger so old balances/counters remain visible."""
-    with db() as c:
-        with c.cursor() as cur:
-            cur.execute("SELECT balance,total_task_rewards FROM users WHERE id=%s", (uid,))
-            u = cur.fetchone()
-            if not u:
-                send(chat, "⚠️ Your account was not found. Send /start and try again.")
-                return
-            cur.execute("""
-                SELECT
-                    COALESCE(SUM(CASE WHEN kind='task_reward' THEN amount ELSE 0 END),0) AS tasks,
-                    COALESCE(SUM(CASE WHEN kind='referral_bonus' THEN amount ELSE 0 END),0) AS referrals,
-                    COALESCE(SUM(CASE WHEN kind='daily_bonus' THEN amount ELSE 0 END),0) AS bonuses
-                FROM transactions WHERE user_id=%s
-            """, (uid,))
-            totals = cur.fetchone()
-    # Keep historical totals visible if an older deployment stored the counter
-    # before transaction-ledger entries were added.
-    tasks = max(int(totals["tasks"] or 0), int(u["total_task_rewards"] or 0))
-    referrals = int(totals["referrals"] or 0)
-    bonuses = int(totals["bonuses"] or 0)
-    total = tasks + referrals + bonuses
-    send(chat,
-        "💵 𝗠𝗬 𝗘𝗔𝗥𝗡𝗜𝗡𝗚𝗦\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-        f"💰 Available balance: ₦{int(u['balance']):,}\n\n"
-        "📊 𝗘𝗔𝗥𝗡𝗜𝗡𝗚𝗦 𝗕𝗥𝗘𝗔𝗞𝗗𝗢𝗪𝗡\n"
-        f"📝 Task earnings: ₦{tasks:,}\n"
-        f"👥 Referral earnings: ₦{referrals:,}\n"
-        f"🎁 Bonus earnings: ₦{bonuses:,}\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"🏆 Total earned: ₦{total:,}")
+    """Show credited earnings separately from the user's spendable balance."""
+    try:
+        with db() as c:
+            with c.cursor() as cur:
+                cur.execute("SELECT balance, total_task_rewards FROM users WHERE id=%s", (uid,))
+                user = cur.fetchone()
+                if not user:
+                    send(chat, "⚠️ Your account was not found. Send /start and try again.")
+                    return
+                cur.execute("""
+                    SELECT
+                        COALESCE(SUM(amount) FILTER (WHERE kind='task_reward'), 0) AS task_total,
+                        COALESCE(SUM(amount) FILTER (WHERE kind='referral_bonus'), 0) AS referral_total,
+                        COALESCE(SUM(amount) FILTER (WHERE kind='daily_bonus'), 0) AS bonus_total
+                    FROM transactions
+                    WHERE user_id=%s
+                """, (uid,))
+                totals = cur.fetchone()
+        task_total = max(int(totals['task_total'] or 0), int(user['total_task_rewards'] or 0))
+        referral_total = int(totals['referral_total'] or 0)
+        bonus_total = int(totals['bonus_total'] or 0)
+        total_earned = task_total + referral_total + bonus_total
+        send(chat,
+            "💵 𝗠𝗬 𝗘𝗔𝗥𝗡𝗜𝗡𝗚𝗦\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            f"💰 Available balance: ₦{int(user['balance']):,}\n\n"
+            "📊 𝗘𝗔𝗥𝗡𝗜𝗡𝗚𝗦 𝗕𝗥𝗘𝗔𝗞𝗗𝗢𝗪𝗡\n\n"
+            f"📝 Task earnings: ₦{task_total:,}\n\n"
+            f"👥 Referral earnings: ₦{referral_total:,}\n\n"
+            f"🎁 Bonus earnings: ₦{bonus_total:,}\n\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            f"🏆 Total earned: ₦{total_earned:,}\n\n"
+            "Note: Total earned is the sum of credited task, referral and bonus rewards. Available balance may be lower after purchases or payout requests.")
+    except Exception:
+        logging.exception("Could not load earnings for user %s", uid)
+        send(chat, "⚠️ My Earnings couldn't load because the account records could not be read. Please try again later or contact support.")
 
 def show_vips(chat):
     rows = []
@@ -384,25 +379,52 @@ def start_deposit(chat, uid):
     send(chat, "➕ ADD FUNDS\nEnter the amount in naira (numbers only).")
 
 def start_payout(chat, uid):
-    u = get_user(uid)
-    if not u or u["balance"] < MIN_WITHDRAWAL:
-        send(chat, f"❌ INSUFFICIENT FUNDS\n\nMinimum payout: ₦{MIN_WITHDRAWAL:,}\n\n"
-                   f"Available balance: ₦{(u['balance'] if u else 0):,}")
-        return
-    with db() as c:
-        with c.cursor() as cur:
-            cur.execute("SELECT COUNT(*) AS n FROM payouts WHERE user_id=%s AND status IN ('pending','paid')", (uid,))
-            previous_requests = cur.fetchone()["n"]
-            cur.execute("SELECT COUNT(*) AS n FROM users WHERE referrer=%s", (uid,))
-            invite_count = cur.fetchone()["n"]
-    if previous_requests > 0 and invite_count < 3:
-        send(chat, f"👥 REFERRAL REQUIREMENT\n\nYou need 3 invited members before requesting another payout.\n\nYour current invites: {invite_count}/3")
-        return
-    set_state(uid, "payout_amount")
-    send(chat, f"💸 𝗙𝗨𝗡𝗗 𝗣𝗔𝗬𝗢𝗨𝗧\n━━━━━━━━━━━━━━━━━━\n"
-               f"💰 Available balance: ₦{u['balance']:,}\n"
-               f"📌 Minimum withdrawal: ₦{MIN_WITHDRAWAL:,}\n\n"
-               "Enter the amount you want to withdraw. Type /cancel to stop.")
+    try:
+        with db() as c:
+            with c.cursor() as cur:
+                cur.execute("SELECT balance FROM users WHERE id=%s", (uid,))
+                user = cur.fetchone()
+                if not user:
+                    send(chat, "⚠️ Your account was not found. Send /start and try again.")
+                    return
+                balance = int(user['balance'] or 0)
+                if balance < MIN_WITHDRAWAL:
+                    send(chat,
+                        "💸 𝗙𝗨𝗡𝗗 𝗣𝗔𝗬𝗢𝗨\n"
+                        "━━━━━━━━━━━━━━━━━━\n\n"
+                        f"❌ Minimum payout: ₦{MIN_WITHDRAWAL:,}\n\n"
+                        f"💰 Your available balance: ₦{balance:,}\n\n"
+                        f"You need ₦{MIN_WITHDRAWAL - balance:,} more before you can request a payout.")
+                    return
+                cur.execute("SELECT COUNT(*) AS n FROM payouts WHERE user_id=%s AND status='pending'", (uid,))
+                pending_count = int(cur.fetchone()['n'])
+                if pending_count:
+                    send(chat, "⏳ You already have a payout request awaiting admin review. Please wait for it to be processed before creating another request.")
+                    return
+                cur.execute("SELECT COUNT(*) AS n FROM payouts WHERE user_id=%s AND status='paid'", (uid,))
+                completed_payouts = int(cur.fetchone()['n'])
+                cur.execute("SELECT COUNT(*) AS n FROM users WHERE referrer=%s", (uid,))
+                invite_count = int(cur.fetchone()['n'])
+        if completed_payouts > 0 and invite_count < 3:
+            send(chat,
+                "👥 𝗥𝗘𝗙𝗘𝗥𝗥𝗔𝗟 𝗥𝗘𝗤𝗨𝗜𝗥𝗘𝗠𝗘𝗡𝗧\n"
+                "━━━━━━━━━━━━━━━━━━\n\n"
+                "You need 3 invited members before requesting another payout.\n\n"
+                f"👥 Successful invites: {invite_count}/3")
+            return
+        set_state(uid, "payout_amount")
+        send(chat,
+            "💸 𝗙𝗨𝗡𝗗 𝗣𝗔𝗬𝗢𝗨𝗧\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            f"💰 Available balance: ₦{balance:,}\n\n"
+            f"📌 Minimum payout: ₦{MIN_WITHDRAWAL:,}\n\n"
+            "1️⃣ Enter the amount you want to withdraw.\n\n"
+            "2️⃣ Enter your account name and account number.\n\n"
+            "3️⃣ Choose Bank transfer, OPay or SmartCash.\n\n"
+            "Your request will be sent to the admin for review. Type /cancel to stop.")
+    except Exception:
+        logging.exception("Could not start payout for user %s", uid)
+        send(chat, "⚠️ Fund Payout is temporarily unavailable because the payout records could not be checked. Please try again later.")
 
 def show_transactions(chat, uid):
     with db() as c:
@@ -620,18 +642,35 @@ def handle_user_state(message, state):
     elif current == "payout_method":
         send(chat, "Please select a payout method using the buttons above.")
     elif current == "support":
-        forwarded = api("forwardMessage", {"chat_id": SUPPORT_ID, "from_chat_id": chat,
-                                           "message_id": message["message_id"]})
+        # Try the configured support account, then fall back to the bot admin.
+        destinations = []
+        if SUPPORT_ID:
+            destinations.append(SUPPORT_ID)
+        if ADMIN_ID not in destinations:
+            destinations.append(ADMIN_ID)
+        forwarded = {"ok": False}
+        for destination in destinations:
+            forwarded = api("forwardMessage", {
+                "chat_id": destination,
+                "from_chat_id": chat,
+                "message_id": message["message_id"]
+            })
+            if forwarded.get("ok"):
+                break
         clear_state(uid)
         if forwarded.get("ok"):
             admin_mid = forwarded.get("result", {}).get("message_id")
             if admin_mid:
                 with db() as c:
                     with c.cursor() as cur:
-                        cur.execute("INSERT INTO support_messages(admin_message_id,user_id) VALUES(%s,%s) ON CONFLICT(admin_message_id) DO NOTHING", (admin_mid, uid))
-            send(chat, "✅ Message sent to support. You can send another message anytime.")
+                        cur.execute(
+                            "INSERT INTO support_messages(admin_message_id,user_id) VALUES(%s,%s) ON CONFLICT(admin_message_id) DO NOTHING",
+                            (admin_mid, uid)
+                        )
+            send(chat, "✅ Your message has been sent to support. The team will reply here.")
         else:
-            send(chat, "❌ Support is unavailable right now. Please try again later.")
+            logging.error("Support delivery failed for user %s; SUPPORT_ID=%s; Telegram response=%s", uid, SUPPORT_ID, forwarded)
+            send(chat, "⚠️ We couldn't deliver your message. Please contact the support account directly or try again later.")
     else:
         clear_state(uid)
 
@@ -751,30 +790,65 @@ def handle_callback(q):
         return
     if data.startswith("payoutmethod_"):
         method = data.split("_", 1)[1]
+        if method not in ("Bank", "OPay", "SmartCash"):
+            answer_callback(q["id"], "Choose a valid payout method.")
+            return
+        if uid != ADMIN_ID and not user_allowed(uid, chat):
+            return
         state = get_state(uid)
         if state["state"] != "payout_method":
             answer_callback(q["id"], "Start a payout request first.")
             return
-        amount, name, number = state["data"].split("|", 2)
-        amount = int(amount)
-        with db() as c:
-            with c.cursor() as cur:
-                cur.execute("SELECT balance FROM users WHERE id=%s FOR UPDATE", (uid,))
-                user = cur.fetchone()
-                if not user or user["balance"] < amount:
-                    send(chat, "❌ Insufficient funds. Your balance has changed; please start again.")
-                    clear_state(uid)
-                    return
-                cur.execute("UPDATE users SET balance=balance-%s,payout_method=%s,account_name=%s,account_number=%s WHERE id=%s",
-                    (amount, method, name, number, uid))
-                cur.execute("INSERT INTO payouts(user_id,amount,method,account_name,account_number) VALUES(%s,%s,%s,%s,%s) RETURNING id",
-                    (uid, amount, method, name, number))
-                payout_id = cur.fetchone()["id"]
-                add_transaction(cur, uid, "payout_reserved", amount, f"Payout request #{payout_id}; reserved pending processing")
-        clear_state(uid)
-        send(ADMIN_ID, f"💸 PAYOUT REQUEST #{payout_id}\nUser: {uid}\nAmount: ₦{amount:,}\nMethod: {method}\nAccount name: {name}\nAccount number: {number}",
-            inline([[{"text":"✅ Mark paid","callback_data":f"paydone_{payout_id}"},{"text":"❌ Decline & refund","callback_data":f"payreject_{payout_id}"}]]))
-        send(chat, f"✅ Withdrawal request submitted.\n\n💵 Amount: ₦{amount:,}\n👤 Account name: {name}\n🔢 Account number: {number}\n🏦 Method: {method}\n\nYour request is pending admin review.")
+        try:
+            amount_text, name, number = state["data"].split("|", 2)
+            amount = int(amount_text)
+            if amount < MIN_WITHDRAWAL or len(name.strip()) < 2 or not number.isdigit() or len(number) < 8:
+                raise ValueError("Invalid payout details")
+            with db() as c:
+                with c.cursor() as cur:
+                    cur.execute("SELECT balance FROM users WHERE id=%s FOR UPDATE", (uid,))
+                    user = cur.fetchone()
+                    if not user or int(user["balance"]) < amount:
+                        send(chat, "❌ Insufficient funds. Your available balance has changed. Please start Fund Payout again.")
+                        clear_state(uid)
+                        return
+                    cur.execute("SELECT id FROM payouts WHERE user_id=%s AND status='pending' LIMIT 1", (uid,))
+                    if cur.fetchone():
+                        send(chat, "⏳ You already have a payout request awaiting admin review.")
+                        clear_state(uid)
+                        return
+                    cur.execute("UPDATE users SET balance=balance-%s,payout_method=%s,account_name=%s,account_number=%s WHERE id=%s RETURNING balance",
+                        (amount, method, name.strip(), number, uid))
+                    if not cur.fetchone():
+                        raise RuntimeError("Could not reserve payout balance")
+                    cur.execute("INSERT INTO payouts(user_id,amount,method,account_name,account_number) VALUES(%s,%s,%s,%s,%s) RETURNING id",
+                        (uid, amount, method, name.strip(), number))
+                    payout_id = cur.fetchone()["id"]
+                    add_transaction(cur, uid, "payout_reserved", amount, f"Payout request #{payout_id}; reserved pending processing")
+            clear_state(uid)
+            admin_notice = send(ADMIN_ID,
+                f"💸 𝗣𝗔𝗬𝗢𝗨𝗧 𝗥𝗘𝗤𝗨𝗘𝗦𝗧 #{payout_id}\n\n"
+                f"🆔 User ID: {uid}\n\n💰 Amount: ₦{amount:,}\n\n"
+                f"🏦 Method: {method}\n\n👤 Account name: {name.strip()}\n\n"
+                f"🔢 Account number: {number}\n\n"
+                "Verify the details and transfer before marking paid.",
+                inline([[{"text":"✅ Mark paid","callback_data":f"paydone_{payout_id}"},
+                         {"text":"❌ Decline & refund","callback_data":f"payreject_{payout_id}"}]]))
+            if admin_notice.get("ok"):
+                send(chat,
+                    "✅ 𝗣𝗔𝗬𝗢𝗨𝗧 𝗥𝗘𝗤𝗨𝗘𝗦𝗧 𝗦𝗨𝗕𝗠𝗜𝗧𝗧𝗘𝗗\n"
+                    "━━━━━━━━━━━━━━━━━━\n\n"
+                    f"💰 Amount: ₦{amount:,}\n\n👤 Account name: {name.strip()}\n\n"
+                    f"🔢 Account number: {number}\n\n🏦 Method: {method}\n\n"
+                    "⏳ Status: Pending admin review.\n\n"
+                    "The amount has been reserved and will be returned if the request is declined.")
+            else:
+                logging.error("Payout #%s saved but admin notification failed: %s", payout_id, admin_notice)
+                send(chat,
+                    f"⚠️ Your payout request #{payout_id} was saved, but the admin notification could not be delivered. Your ₦{amount:,} remains reserved. Please contact support and quote this request ID.")
+        except Exception:
+            logging.exception("Payout submission failed for user %s", uid)
+            send(chat, "⚠️ We couldn't submit this payout request. No success has been recorded. Please try again or contact support.")
         return
     if data.startswith("buy_"):
         # The admin account can also use the user-facing menu for testing.
@@ -1045,7 +1119,18 @@ def webhook():
         elif "callback_query" in update:
             handle_callback(update["callback_query"])
     except Exception:
-        logging.exception("Webhook update failed")
+        logging.exception("Webhook update failed; update=%s", update)
+        try:
+            message = update.get("message") or {}
+            chat = (message.get("chat") or {}).get("id")
+            if chat:
+                send(chat, "⚠️ Something went wrong while processing that request. Please try again. If it keeps happening, contact support.")
+            callback = update.get("callback_query") or {}
+            callback_chat = ((callback.get("message") or {}).get("chat") or {}).get("id")
+            if callback_chat:
+                send(callback_chat, "⚠️ That action couldn't be completed. Please try again or contact support.")
+        except Exception:
+            logging.exception("Could not send webhook error notice")
     return jsonify(ok=True)
 
 # Gunicorn imports app.py, so initialize and register webhook at import time.
