@@ -23,21 +23,21 @@ WEBHOOK_SECRET = os.environ["WEBHOOK_SECRET"]
 BASE_URL = os.environ.get("RENDER_EXTERNAL_URL", "").rstrip("/")
 PAYMENT_INSTRUCTIONS = os.environ.get(
     "PAYMENT_INSTRUCTIONS",
-    "Contact support for the current verified payment instructions."
+    "SmartCash: 9077729199\nAccount name: Kash Cash"
 )
 BOT_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
-# VIP purchases provide non-cash membership features. They do not promise
-# increased cash earnings. Task rewards are separately funded and approved.
+# Task rewards are credited only after valid completion and admin approval.
+# Displayed daily amounts are maximum possible estimates, not guaranteed income.
 VIP_PLANS = {
     "free": {"name": "FREE", "price": 0, "days": 0, "perks": "Standard access"},
-    "vip1": {"name": "VIP 1", "price": 500, "days": 8, "perks": "VIP profile badge and member-only themes"},
-    "vip2": {"name": "VIP 2", "price": 1000, "days": 8, "perks": "VIP 1 perks plus extra profile themes"},
-    "vip3": {"name": "VIP 3", "price": 1500, "days": 8, "perks": "VIP 2 perks plus priority support queue"},
-    "vip4": {"name": "VIP 4", "price": 2000, "days": 8, "perks": "All VIP perks and exclusive profile themes"},
+    "vip1": {"name": "VIP 1", "price": 500, "days": 8, "perks": "Up to 3 writing tasks per day"},
+    "vip2": {"name": "VIP 2", "price": 1000, "days": 8, "perks": "Up to 6 writing tasks per day"},
+    "vip3": {"name": "VIP 3", "price": 1500, "days": 8, "perks": "Up to 9 writing tasks per day"},
+    "vip4": {"name": "VIP 4", "price": 2000, "days": 8, "perks": "Up to 12 writing tasks per day"},
 }
 TASK_REWARD = 40
-DAILY_TASK_LIMIT = 1
+DAILY_TASK_LIMITS = {"free": 1, "vip1": 3, "vip2": 6, "vip3": 9, "vip4": 12}
 MIN_WITHDRAWAL = 500
 CHANNELS = ["@Elior_updates"]
 
@@ -46,7 +46,7 @@ def connect():
 
 def api(method, payload=None):
     try:
-        r = requests.post(f"{BOT_API}/{method}", json=payload or {}, timeout=25)
+        r = requests.post(f"{BOT_API}/{method}", json=payload or {}, timeout=12)
         data = r.json()
         if not data.get("ok"):
             logging.warning("Telegram API %s: %s", method, data)
@@ -94,7 +94,9 @@ def init_db():
         total_task_rewards BIGINT NOT NULL DEFAULT 0,
         joined TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
         referrer BIGINT, vip_plan TEXT NOT NULL DEFAULT 'free',
-        vip_until TIMESTAMP, blocked BOOLEAN NOT NULL DEFAULT FALSE
+        vip_until TIMESTAMP, blocked BOOLEAN NOT NULL DEFAULT FALSE,
+        payout_method TEXT NOT NULL DEFAULT '', account_name TEXT NOT NULL DEFAULT '',
+        account_number TEXT NOT NULL DEFAULT ''
     );
     CREATE TABLE IF NOT EXISTS tasks (
         id SERIAL PRIMARY KEY, title TEXT NOT NULL, description TEXT NOT NULL,
@@ -134,6 +136,10 @@ def init_db():
     CREATE TABLE IF NOT EXISTS settings (
         key TEXT PRIMARY KEY, value TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS support_messages (
+        id SERIAL PRIMARY KEY, admin_message_id BIGINT UNIQUE NOT NULL,
+        user_id BIGINT NOT NULL, created TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
     """
     with connect() as c:
         with c.cursor() as cur:
@@ -144,6 +150,9 @@ def init_db():
                 ALTER TABLE users ADD COLUMN IF NOT EXISTS vip_plan TEXT NOT NULL DEFAULT 'free';
                 ALTER TABLE users ADD COLUMN IF NOT EXISTS vip_until TIMESTAMP;
                 ALTER TABLE users ADD COLUMN IF NOT EXISTS blocked BOOLEAN NOT NULL DEFAULT FALSE;
+                ALTER TABLE users ADD COLUMN IF NOT EXISTS payout_method TEXT NOT NULL DEFAULT '';
+                ALTER TABLE users ADD COLUMN IF NOT EXISTS account_name TEXT NOT NULL DEFAULT '';
+                ALTER TABLE users ADD COLUMN IF NOT EXISTS account_number TEXT NOT NULL DEFAULT '';
                 ALTER TABLE task_submissions ADD COLUMN IF NOT EXISTS reason TEXT;
                 ALTER TABLE task_submissions ADD COLUMN IF NOT EXISTS processed TIMESTAMP;
             """)
@@ -175,18 +184,39 @@ def register(tg_user, start_arg=""):
     referrer = None
     if start_arg.startswith("ref_"):
         try:
-            r = int(start_arg[4:])
-            if r != uid:
-                referrer = r
+            candidate = int(start_arg[4:])
+            if candidate != uid:
+                referrer = candidate
         except ValueError:
             pass
+    created = False
     with connect() as c:
         with c.cursor() as cur:
-            cur.execute("""
-                INSERT INTO users(id,name,username,referrer)
-                VALUES(%s,%s,%s,%s)
-                ON CONFLICT(id) DO UPDATE SET name=EXCLUDED.name,username=EXCLUDED.username
-            """, (uid, tg_user.get("first_name", ""), tg_user.get("username", ""), referrer))
+            cur.execute("SELECT id FROM users WHERE id=%s", (uid,))
+            exists = cur.fetchone()
+            if not exists:
+                cur.execute("SELECT id FROM users WHERE id=%s", (referrer,)) if referrer else None
+                valid_ref = bool(referrer and cur.fetchone()) if referrer else False
+                cur.execute("""INSERT INTO users(id,name,username,referrer)
+                    VALUES(%s,%s,%s,%s)""", (uid, tg_user.get("first_name", ""),
+                    tg_user.get("username", ""), referrer if valid_ref else None))
+                created = True
+            else:
+                cur.execute("UPDATE users SET name=%s,username=%s WHERE id=%s",
+                    (tg_user.get("first_name", ""), tg_user.get("username", ""), uid))
+            if created and referrer:
+                cur.execute("SELECT referrer FROM users WHERE id=%s", (uid,))
+                row = cur.fetchone()
+                if row and row["referrer"]:
+                    cur.execute("SELECT COUNT(*) AS n FROM users WHERE referrer=%s", (row["referrer"],))
+                    count = cur.fetchone()["n"]
+                    notify_ref = row["referrer"]
+                else:
+                    notify_ref = None
+            else:
+                notify_ref = None
+    if notify_ref:
+        send(notify_ref, f"🎉 New referral joined successfully!\nYour invited users: {count}")
 
 def member_check(uid):
     for channel in CHANNELS:
@@ -200,7 +230,7 @@ def ask_to_join(chat):
     rows = [[{"text": f"Join {ch}", "url": "https://t.me/" + ch.lstrip("@")}]
             for ch in CHANNELS]
     rows.append([{"text": "✅ Check membership", "callback_data": "check_membership"}])
-    send(chat, "🔒 Join all three required channels, then tap Check membership.", inline(rows))
+    send(chat, "🔒 Join the required channel, then tap Check membership.", inline(rows))
 
 def get_user(uid):
     with connect() as c:
@@ -237,9 +267,13 @@ def show_earnings(chat, uid):
             referrals = cur.fetchone()["total"]
             cur.execute("SELECT COALESCE(SUM(amount),0) AS total FROM transactions WHERE user_id=%s AND kind='daily_bonus'", (uid,))
             bonuses = cur.fetchone()["total"]
-    send(chat, f"💵 MY EARNINGS\n\nAvailable balance: ₦{u['balance']:,}\n"
-               f"Approved task rewards: ₦{u['total_task_rewards']:,}\n"
-               f"Referral bonuses: ₦{referrals:,}\nDaily bonuses: ₦{bonuses:,}")
+    total = int(u["total_task_rewards"] or 0) + int(referrals or 0) + int(bonuses or 0)
+    send(chat, f"💵 𝗠𝗬 𝗘𝗔𝗥𝗡𝗜𝗡𝗚𝗦\n\n"
+        f"💰 Available balance: ₦{u['balance']:,}\n"
+        f"📝 Task earnings: ₦{u['total_task_rewards']:,}\n"
+        f"👥 Referral earnings: ₦{referrals:,}\n"
+        f"🎁 Bonus earnings: ₦{bonuses:,}\n"
+        f"📊 Total earned: ₦{total:,}")
 
 def show_vips(chat):
     rows = []
@@ -248,10 +282,16 @@ def show_vips(chat):
             continue
         rows.append([{"text": f"💎 {p['name']} — ₦{p['price']:,}", "callback_data": f"vip_{key}"}])
     rows.append([{"text": "⬅️ Back", "callback_data": "back_home"}])
-    send(chat, "💎 MEMBERSHIP PLANS\n\nMembership purchases unlock the listed non-cash features.\n"
-               "They do not guarantee income or increase cash rewards.\n\n"
-               + "\n".join(f"{p['name']}: ₦{p['price']:,} / {p['days']} days — {p['perks']}"
-                           for k, p in VIP_PLANS.items() if k != "free"), inline(rows))
+    lines = ["💎 𝗩𝗜𝗣 𝗣𝗟𝗔𝗡𝗦", "", "Daily writing-task limits:"]
+    for k, p in VIP_PLANS.items():
+        if k == "free": continue
+        limit = DAILY_TASK_LIMITS[k]
+        lines.append(f"\n{p['name']} — ₦{p['price']:,} / {p['days']} days\n"
+                     f"📝 Tasks per day: {limit}\n"
+                     f"💵 Possible reward at ₦{TASK_REWARD} per approved task: up to ₦{limit*TASK_REWARD:,}/day\n"
+                     f"⭐ {p['perks']}")
+    lines.append("\nRewards depend on completing valid tasks and admin approval; they are not automatic or guaranteed.")
+    send(chat, "\n".join(lines), inline(rows))
 
 def show_tasks(chat, uid):
     with connect() as c:
@@ -261,7 +301,10 @@ def show_tasks(chat, uid):
                 WHERE user_id=%s AND created::date=CURRENT_DATE
             """, (uid,))
             used = cur.fetchone()["n"]
-            if used >= DAILY_TASK_LIMIT:
+            user = get_user(uid)
+            plan_key = user["vip_plan"] if user and user["vip_until"] and user["vip_until"] > datetime.utcnow() else "free"
+            limit = DAILY_TASK_LIMITS.get(plan_key, 1)
+            if used >= limit:
                 send(chat, "📋 You've reached today's task limit. Please check again tomorrow.")
                 return
             cur.execute("""
@@ -285,12 +328,13 @@ def start_deposit(chat, uid):
 
 def start_payout(chat, uid):
     u = get_user(uid)
-    send(chat, f"💸 FUND PAYOUT\nAvailable balance: ₦{u['balance']:,}\nMinimum payout: ₦{MIN_WITHDRAWAL:,}\n"
-               "Choose a payout method:",
-         inline([[{"text": "Bank", "callback_data": "payoutmethod_Bank"}],
-                 [{"text": "OPay", "callback_data": "payoutmethod_OPay"}],
-                 [{"text": "SmartCash", "callback_data": "payoutmethod_SmartCash"}],
-                 [{"text": "⬅️ Back", "callback_data": "back_home"}]]))
+    if not u or u["balance"] < MIN_WITHDRAWAL:
+        send(chat, f"❌ Insufficient funds.\nMinimum payout is ₦{MIN_WITHDRAWAL:,}.\n"
+                   f"Your available balance: ₦{(u['balance'] if u else 0):,}")
+        return
+    set_state(uid, "payout_amount")
+    send(chat, f"💸 𝗙𝗨𝗡𝗗 𝗣𝗔𝗬𝗢𝗨𝗧\n\nAvailable balance: ₦{u['balance']:,}\n"
+               f"Minimum withdrawal: ₦{MIN_WITHDRAWAL:,}\n\nEnter the amount you want to withdraw:")
 
 def show_transactions(chat, uid):
     with connect() as c:
@@ -335,6 +379,10 @@ def handle_text(message):
     start_arg = text.split(maxsplit=1)[1] if text.startswith("/start ") else ""
     register(tg_user, start_arg)
 
+    if text == "/admin" and uid != ADMIN_ID:
+        send(chat, "⛔ Unauthorized user. This command is for the administrator only.")
+        return
+
     if text.startswith("/start"):
         if not member_check(uid):
             ask_to_join(chat)
@@ -350,6 +398,17 @@ def handle_text(message):
         clear_state(uid)
         send(chat, "Cancelled.", home_keyboard())
         return
+
+    if uid == ADMIN_ID and message.get("reply_to_message"):
+        replied_id = message["reply_to_message"].get("message_id")
+        with connect() as c:
+            with c.cursor() as cur:
+                cur.execute("SELECT user_id FROM support_messages WHERE admin_message_id=%s", (replied_id,))
+                ticket = cur.fetchone()
+        if ticket:
+            copied = api("copyMessage", {"chat_id": ticket["user_id"], "from_chat_id": chat, "message_id": message["message_id"]})
+            send(chat, "✅ Reply delivered." if copied.get("ok") else "❌ Could not deliver reply.")
+            return
 
     if uid == ADMIN_ID and handle_admin_state(message):
         return
@@ -384,11 +443,15 @@ def handle_text(message):
             with c.cursor() as cur:
                 cur.execute("SELECT COUNT(*) AS n FROM users WHERE referrer=%s", (uid,))
                 count = cur.fetchone()["n"]
-        send(chat, f"👥 REFER & EARN\nYour invite link:\nhttps://t.me/{me}?start=ref_{uid}\n\n"
-                   f"Invited accounts: {count}\nReferral rewards, if enabled, are credited only under published rules.")
+        send(chat, f"👥 𝗥𝗘𝗙𝗘𝗥 & 𝗘𝗔𝗥𝗡\n\n🔗 Your invite link:\nhttps://t.me/{me}?start=ref_{uid}\n\n"
+                   f"🎉 Successful referrals: {count}\nShare your link with new users.")
     elif text == "⚙️ Account Settings":
-        send(chat, "⚙️ ACCOUNT SETTINGS\nYour Telegram account is linked by your Telegram ID.\n"
-                   "Never share login codes, passwords or payment PINs.")
+        u = get_user(uid)
+        send(chat, f"⚙️ 𝗔𝗖𝗖𝗢𝗨𝗡𝗧 𝗦𝗘𝗧𝗧𝗜𝗡𝗚𝗦\n\n"
+            f"🏦 Saved method: {u['payout_method'] or 'Not set'}\n👤 Account name: {u['account_name'] or 'Not set'}\n"
+            f"🔢 Account number: {u['account_number'] or 'Not set'}\n\n{bonus_status(uid)}",
+            inline([[{"text":"✏️ Edit payout details","callback_data":"edit_payout"}],
+                    [{"text":"⬅️ Back","callback_data":"back_home"}]]))
     elif text == "🆘 Support":
         set_state(uid, "support")
         send(chat, "🆘 Send your message to support. Type /cancel to stop.")
@@ -403,15 +466,33 @@ def handle_user_state(message, state):
     uid, chat = message["from"]["id"], message["chat"]["id"]
     text = message.get("text", "").strip()
     current = state["state"]
-    if current == "deposit_amount":
+    if current == "settings_account_name":
+        if len(text) < 2:
+            send(chat, "Enter a valid account name.")
+            return
+        set_state(uid, "settings_account_number", text)
+        send(chat, "🔢 Enter your account number:")
+    elif current == "settings_account_number":
+        if not text.isdigit() or len(text) < 8:
+            send(chat, "Enter a valid account number.")
+            return
+        set_state(uid, "settings_account_method", state["data"] + "|" + text)
+        send(chat, "🏦 Choose your payout method:", inline([
+            [{"text":"Bank transfer","callback_data":"settingsmethod_Bank"}],
+            [{"text":"OPay","callback_data":"settingsmethod_OPay"}],
+            [{"text":"SmartCash","callback_data":"settingsmethod_SmartCash"}]]))
+    elif current == "settings_account_method":
+        send(chat, "Please select a method using the buttons.")
+    elif current == "deposit_amount":
         amount = parse_amount(text)
         if not amount or amount < 100:
             send(chat, "Enter a valid amount of at least ₦100.")
             return
         set_state(uid, "deposit_receipt", amount)
-        send(chat, f"💳 DEPOSIT ₦{amount:,}\n\n{PAYMENT_INSTRUCTIONS}\n\n"
-                   "After making payment, send the payment receipt screenshot here. "
-                   "Your balance is credited only after independent admin verification.")
+        send(chat, f"💳 𝗗𝗘𝗣𝗢𝗦𝗜𝗧 𝗜𝗡𝗦𝗧𝗥𝗨𝗖𝗧𝗜𝗢𝗡𝗦\n\n💰 Amount: ₦{amount:,}\n\n"
+                   f"🏦 Kindly send your deposit to:\n{PAYMENT_INSTRUCTIONS}\n\n"
+                   "📸 When done, send your payment screenshot here.\n"
+                   "Your balance will be credited after the admin verifies the payment.")
     elif current == "deposit_receipt":
         if not message.get("photo"):
             send(chat, "Please send the receipt as a photo, or /cancel.")
@@ -429,47 +510,49 @@ def handle_user_state(message, state):
             "reply_markup": inline([[{"text": "✅ Verify & Credit", "callback_data": f"depapprove_{dep_id}"},
                                       {"text": "❌ Reject", "callback_data": f"depreject_{dep_id}"}]])})
         send(chat, "✅ Deposit request submitted for verification. It is not credited yet.")
+    elif current == "payout_amount":
+        amount = parse_amount(text)
+        u = get_user(uid)
+        if not amount or amount < MIN_WITHDRAWAL:
+            send(chat, f"❌ Minimum withdrawal is ₦{MIN_WITHDRAWAL:,}. Enter a valid amount.")
+            return
+        if not u or amount > u["balance"]:
+            send(chat, f"❌ Insufficient funds. Available balance: ₦{u['balance'] if u else 0:,}.")
+            return
+        set_state(uid, "payout_account_name", str(amount))
+        send(chat, "👤 Kindly enter your account name:")
     elif current == "payout_account_name":
+        if len(text) < 2:
+            send(chat, "Please enter the full account name.")
+            return
         set_state(uid, "payout_account_number", state["data"] + "|" + text)
-        send(chat, "Enter your account number.")
+        send(chat, "🔢 Kindly enter your account number:")
     elif current == "payout_account_number":
         if not text.isdigit() or len(text) < 8:
             send(chat, "Enter a valid account number.")
             return
-        method, amount, name = state["data"].split("|", 2)
-        set_state(uid, "payout_amount", f"{method}|{amount}|{name}|{text}")
-        send(chat, "Enter the payout amount in naira.")
-    elif current == "payout_amount":
-        amount = parse_amount(text)
-        method, _old, name, number = state["data"].split("|", 3)
-        if not amount or amount < MIN_WITHDRAWAL:
-            send(chat, f"Minimum payout is ₦{MIN_WITHDRAWAL:,}.")
-            return
-        with connect() as c:
-            with c.cursor() as cur:
-                cur.execute("SELECT balance FROM users WHERE id=%s FOR UPDATE", (uid,))
-                user = cur.fetchone()
-                if user["balance"] < amount:
-                    send(chat, "Insufficient available balance.")
-                    return
-                cur.execute("UPDATE users SET balance=balance-%s WHERE id=%s", (amount, uid))
-                cur.execute("""
-                    INSERT INTO payouts(user_id,amount,method,account_name,account_number)
-                    VALUES(%s,%s,%s,%s,%s) RETURNING id
-                """, (uid, amount, method, name, number))
-                payout_id = cur.fetchone()["id"]
-                add_transaction(cur, uid, "payout_reserved", amount, f"Payout request #{payout_id}; reserved pending processing")
-        clear_state(uid)
-        send(ADMIN_ID, f"💸 PAYOUT REQUEST #{payout_id}\nUser: {uid}\nAmount: ₦{amount:,}\n"
-                       f"Method: {method}\nName: {name}\nAccount: {number}",
-             inline([[{"text": "✅ Mark paid", "callback_data": f"paydone_{payout_id}"},
-                      {"text": "❌ Decline & refund", "callback_data": f"payreject_{payout_id}"}]]))
-        send(chat, "✅ Payout request submitted. Funds are reserved while it is reviewed.")
+        amount, name = state["data"].split("|", 1)
+        set_state(uid, "payout_method", f"{amount}|{name}|{text}")
+        send(chat, "🏦 Kindly select your payout method:", inline([
+            [{"text": "Bank transfer", "callback_data": "payoutmethod_Bank"}],
+            [{"text": "OPay", "callback_data": "payoutmethod_OPay"}],
+            [{"text": "SmartCash", "callback_data": "payoutmethod_SmartCash"}],
+            [{"text": "⬅️ Cancel", "callback_data": "back_home"}]]))
+    elif current == "payout_method":
+        send(chat, "Please select a payout method using the buttons above.")
     elif current == "support":
         forwarded = api("forwardMessage", {"chat_id": SUPPORT_ID, "from_chat_id": chat,
                                            "message_id": message["message_id"]})
         clear_state(uid)
-        send(chat, "✅ Message sent to support." if forwarded.get("ok") else "Support is unavailable right now.")
+        if forwarded.get("ok"):
+            admin_mid = forwarded.get("result", {}).get("message_id")
+            if admin_mid:
+                with connect() as c:
+                    with c.cursor() as cur:
+                        cur.execute("INSERT INTO support_messages(admin_message_id,user_id) VALUES(%s,%s) ON CONFLICT(admin_message_id) DO NOTHING", (admin_mid, uid))
+            send(chat, "✅ Message sent to support. You can send another message anytime.")
+        else:
+            send(chat, "❌ Support is unavailable right now. Please try again later.")
     else:
         clear_state(uid)
 
@@ -482,8 +565,22 @@ def parse_amount(value):
     except (InvalidOperation, AttributeError):
         return None
 
+def bonus_status(uid):
+    with connect() as c:
+        with c.cursor() as cur:
+            cur.execute("SELECT created FROM transactions WHERE user_id=%s AND kind='daily_bonus' ORDER BY created DESC LIMIT 1", (uid,))
+            row = cur.fetchone()
+            cur.execute("SELECT value FROM settings WHERE key='daily_bonus'")
+            setting = cur.fetchone()
+    if not setting or int(setting["value"]) <= 0:
+        return "🎁 Daily bonus: currently unavailable."
+    if row:
+        next_time = row["created"] + timedelta(hours=24)
+        if datetime.now() < next_time:
+            return f"🎁 Next bonus available: {next_time:%d %b %Y, %H:%M}."
+    return "🎁 Your daily bonus is ready to claim!"
+
 def claim_bonus(chat, uid):
-    today = date.today().isoformat()
     with connect() as c:
         with c.cursor() as cur:
             cur.execute("SELECT value FROM settings WHERE key='daily_bonus'")
@@ -491,10 +588,10 @@ def claim_bonus(chat, uid):
             if bonus <= 0:
                 send(chat, "🎁 No daily bonus is currently available.")
                 return
-            cur.execute("SELECT 1 FROM transactions WHERE user_id=%s AND kind='daily_bonus' AND created::date=%s",
-                        (uid, today))
-            if cur.fetchone():
-                send(chat, "You've already claimed today's bonus.")
+            cur.execute("SELECT created FROM transactions WHERE user_id=%s AND kind='daily_bonus' ORDER BY created DESC LIMIT 1", (uid,))
+            last = cur.fetchone()
+            if last and last["created"] + timedelta(hours=24) > datetime.now():
+                send(chat, bonus_status(uid))
                 return
             cur.execute("UPDATE users SET balance=balance+%s WHERE id=%s", (bonus, uid))
             add_transaction(cur, uid, "daily_bonus", bonus, "Admin-funded daily bonus")
@@ -512,15 +609,22 @@ def handle_callback(q):
             ask_to_join(chat)
         return
     if data == "back_home":
+        clear_state(uid)
         send(chat, "🏠 Main menu", home_keyboard())
+        return
+    if data == "edit_payout":
+        set_state(uid, "settings_account_name")
+        send(chat, "👤 Enter the account holder's full name:")
         return
     if data.startswith("vip_"):
         key = data[4:]
         p = VIP_PLANS.get(key)
         if not p:
             return
-        send(chat, f"💎 {p['name']}\nPrice: ₦{p['price']:,}\nDuration: {p['days']} days\n"
-                   f"Benefits: {p['perks']}\n\nThis is a membership purchase, not an income or investment product.",
+        limit = DAILY_TASK_LIMITS.get(key, 1)
+        send(chat, f"💎 𝗣𝗟𝗔𝗡: {p['name']}\n\n💳 Price: ₦{p['price']:,}\n⏳ Duration: {p['days']} days\n"
+                   f"📝 Writing tasks per day: {limit}\n💵 Possible daily task reward: up to ₦{limit*TASK_REWARD:,} if all tasks are completed and approved.\n"
+                   f"⭐ Benefits: {p['perks']}\n\nTask rewards require valid completion and approval; they are not guaranteed.",
              inline([[{"text": f"Activate for ₦{p['price']:,}", "callback_data": f"buy_{key}"}],
                      [{"text": "⬅️ Back", "callback_data": "back_vips"}]]))
         return
@@ -533,7 +637,10 @@ def handle_callback(q):
             with c.cursor() as cur:
                 cur.execute("SELECT COUNT(*) AS n FROM task_submissions WHERE user_id=%s AND created::date=CURRENT_DATE",
                             (uid,))
-                if cur.fetchone()["n"] >= DAILY_TASK_LIMIT:
+                user = get_user(uid)
+                plan_key = user["vip_plan"] if user and user["vip_until"] and user["vip_until"] > datetime.utcnow() else "free"
+                limit = DAILY_TASK_LIMITS.get(plan_key, 1)
+                if cur.fetchone()["n"] >= limit:
                     send(chat, "Today's task limit reached.")
                     return
                 cur.execute("SELECT id FROM tasks WHERE id=%s AND active=TRUE", (task_id,))
@@ -545,13 +652,46 @@ def handle_callback(q):
                     ON CONFLICT(user_id,task_id) DO NOTHING RETURNING id
                 """, (uid, task_id, TASK_REWARD))
                 sub = cur.fetchone()
-        send(chat, "📸 Complete the task and send your screenshot proof here." if sub
+        send(chat, "📝 Complete the writing-notes task by following its instructions.\n\n📸 When finished, send a clear screenshot of your written notes as proof." if sub
              else "You already submitted this task.")
+        return
+    if data.startswith("settingsmethod_"):
+        method = data.split("_", 1)[1]
+        state = get_state(uid)
+        if state["state"] != "settings_account_method": return
+        name, number = state["data"].split("|", 1)
+        with connect() as c:
+            with c.cursor() as cur:
+                cur.execute("UPDATE users SET payout_method=%s,account_name=%s,account_number=%s WHERE id=%s", (method,name,number,uid))
+        clear_state(uid)
+        send(chat, "✅ Payout account details saved.")
         return
     if data.startswith("payoutmethod_"):
         method = data.split("_", 1)[1]
-        set_state(uid, "payout_account_name", f"{method}|0")
-        send(chat, "Enter the account holder's full name.")
+        state = get_state(uid)
+        if state["state"] != "payout_method":
+            answer_callback(q["id"], "Start a payout request first.")
+            return
+        amount, name, number = state["data"].split("|", 2)
+        amount = int(amount)
+        with connect() as c:
+            with c.cursor() as cur:
+                cur.execute("SELECT balance FROM users WHERE id=%s FOR UPDATE", (uid,))
+                user = cur.fetchone()
+                if not user or user["balance"] < amount:
+                    send(chat, "❌ Insufficient funds. Your balance has changed; please start again.")
+                    clear_state(uid)
+                    return
+                cur.execute("UPDATE users SET balance=balance-%s,payout_method=%s,account_name=%s,account_number=%s WHERE id=%s",
+                    (amount, method, name, number, uid))
+                cur.execute("INSERT INTO payouts(user_id,amount,method,account_name,account_number) VALUES(%s,%s,%s,%s,%s) RETURNING id",
+                    (uid, amount, method, name, number))
+                payout_id = cur.fetchone()["id"]
+                add_transaction(cur, uid, "payout_reserved", amount, f"Payout request #{payout_id}; reserved pending processing")
+        clear_state(uid)
+        send(ADMIN_ID, f"💸 PAYOUT REQUEST #{payout_id}\nUser: {uid}\nAmount: ₦{amount:,}\nMethod: {method}\nAccount name: {name}\nAccount number: {number}",
+            inline([[{"text":"✅ Mark paid","callback_data":f"paydone_{payout_id}"},{"text":"❌ Decline & refund","callback_data":f"payreject_{payout_id}"}]]))
+        send(chat, f"✅ Withdrawal request submitted.\n\n💵 Amount: ₦{amount:,}\n👤 Account name: {name}\n🔢 Account number: {number}\n🏦 Method: {method}\n\nYour request is pending admin review.")
         return
     if uid != ADMIN_ID:
         if data.startswith("buy_") and user_allowed(uid, chat):
@@ -574,8 +714,9 @@ def buy_plan(chat, uid, key):
             cur.execute("UPDATE users SET balance=balance-%s,vip_plan=%s,vip_until=%s WHERE id=%s",
                         (plan["price"], key, expiry, uid))
             add_transaction(cur, uid, "membership_purchase", plan["price"], f"{plan['name']} membership for {plan['days']} days")
-    send(chat, f"✅ {plan['name']} activated!\nExpires: {expiry:%d %b %Y %H:%M} UTC\n"
-               f"Benefits: {plan['perks']}")
+    limit = DAILY_TASK_LIMITS.get(key, 1)
+    send(chat, f"🎉 {plan['name']} activated successfully!\n\n⏳ Expires: {expiry:%d %b %Y %H:%M} UTC\n"
+               f"📝 Daily writing-task limit: {limit}\n⭐ Benefits: {plan['perks']}")
 
 def admin_callback(data, chat):
     if data.startswith("approve_"):
