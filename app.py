@@ -182,8 +182,29 @@ def init_db():
                 ALTER TABLE users ADD COLUMN IF NOT EXISTS payout_method TEXT NOT NULL DEFAULT '';
                 ALTER TABLE users ADD COLUMN IF NOT EXISTS account_name TEXT NOT NULL DEFAULT '';
                 ALTER TABLE users ADD COLUMN IF NOT EXISTS account_number TEXT NOT NULL DEFAULT '';
+                ALTER TABLE users ADD COLUMN IF NOT EXISTS balance BIGINT NOT NULL DEFAULT 0;
+                ALTER TABLE users ADD COLUMN IF NOT EXISTS total_task_rewards BIGINT NOT NULL DEFAULT 0;
+                ALTER TABLE users ADD COLUMN IF NOT EXISTS referrer BIGINT;
+                ALTER TABLE users ADD COLUMN IF NOT EXISTS vip_plan TEXT NOT NULL DEFAULT 'free';
+                ALTER TABLE users ADD COLUMN IF NOT EXISTS vip_until TIMESTAMP;
+                ALTER TABLE users ADD COLUMN IF NOT EXISTS blocked BOOLEAN NOT NULL DEFAULT FALSE;
+                ALTER TABLE users ADD COLUMN IF NOT EXISTS payout_method TEXT NOT NULL DEFAULT '';
+                ALTER TABLE users ADD COLUMN IF NOT EXISTS account_name TEXT NOT NULL DEFAULT '';
+                ALTER TABLE users ADD COLUMN IF NOT EXISTS account_number TEXT NOT NULL DEFAULT '';
                 ALTER TABLE task_submissions ADD COLUMN IF NOT EXISTS reason TEXT;
                 ALTER TABLE task_submissions ADD COLUMN IF NOT EXISTS processed TIMESTAMP;
+                ALTER TABLE payouts ADD COLUMN IF NOT EXISTS method TEXT NOT NULL DEFAULT '';
+                ALTER TABLE payouts ADD COLUMN IF NOT EXISTS account_name TEXT NOT NULL DEFAULT '';
+                ALTER TABLE payouts ADD COLUMN IF NOT EXISTS account_number TEXT NOT NULL DEFAULT '';
+                ALTER TABLE payouts ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'pending';
+                ALTER TABLE payouts ADD COLUMN IF NOT EXISTS reason TEXT;
+                ALTER TABLE payouts ADD COLUMN IF NOT EXISTS reference TEXT;
+                ALTER TABLE payouts ADD COLUMN IF NOT EXISTS created TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP;
+                ALTER TABLE payouts ADD COLUMN IF NOT EXISTS processed TIMESTAMP;
+                ALTER TABLE transactions ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'adjustment';
+                ALTER TABLE transactions ADD COLUMN IF NOT EXISTS amount BIGINT NOT NULL DEFAULT 0;
+                ALTER TABLE transactions ADD COLUMN IF NOT EXISTS note TEXT NOT NULL DEFAULT '';
+                ALTER TABLE transactions ADD COLUMN IF NOT EXISTS created TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP;
             """)
             cur.execute("INSERT INTO settings(key,value) VALUES('daily_bonus','0') ON CONFLICT(key) DO NOTHING")
 
@@ -289,42 +310,52 @@ def show_profile(chat, uid):
                f"Registered: {u['joined']:%d %b %Y}\nMembership: {plan}\nExpires: {expiry}")
 
 def show_earnings(chat, uid):
-    """Show credited earnings separately from the user's spendable balance."""
+    """Show spendable balance and credited earnings without hiding a valid balance."""
     try:
         with db() as c:
             with c.cursor() as cur:
                 cur.execute("SELECT balance, total_task_rewards FROM users WHERE id=%s", (uid,))
                 user = cur.fetchone()
-                if not user:
-                    send(chat, "⚠️ Your account was not found. Send /start and try again.")
-                    return
-                cur.execute("""
-                    SELECT
-                        COALESCE(SUM(amount) FILTER (WHERE kind='task_reward'), 0) AS task_total,
-                        COALESCE(SUM(amount) FILTER (WHERE kind='referral_bonus'), 0) AS referral_total,
-                        COALESCE(SUM(amount) FILTER (WHERE kind='daily_bonus'), 0) AS bonus_total
-                    FROM transactions
-                    WHERE user_id=%s
-                """, (uid,))
-                totals = cur.fetchone()
-        task_total = max(int(totals['task_total'] or 0), int(user['total_task_rewards'] or 0))
-        referral_total = int(totals['referral_total'] or 0)
-        bonus_total = int(totals['bonus_total'] or 0)
+        if not user:
+            send(chat, "⚠️ Your account was not found. Please send /start first.")
+            return
+
+        task_total = int(user.get("total_task_rewards") or 0)
+        referral_total = 0
+        bonus_total = 0
+        # The account balance remains available even if an older ledger needs migration.
+        try:
+            with db() as c:
+                with c.cursor() as cur:
+                    cur.execute("""
+                        SELECT
+                            COALESCE(SUM(CASE WHEN kind='task_reward' THEN amount ELSE 0 END),0) AS tasks,
+                            COALESCE(SUM(CASE WHEN kind='referral_bonus' THEN amount ELSE 0 END),0) AS referrals,
+                            COALESCE(SUM(CASE WHEN kind='daily_bonus' THEN amount ELSE 0 END),0) AS bonuses
+                        FROM transactions WHERE user_id=%s
+                    """, (uid,))
+                    totals = cur.fetchone() or {}
+            task_total = max(task_total, int(totals.get('tasks') or 0))
+            referral_total = int(totals.get('referrals') or 0)
+            bonus_total = int(totals.get('bonuses') or 0)
+        except Exception:
+            logging.exception("Earnings ledger unavailable for user %s; showing account counters", uid)
+
         total_earned = task_total + referral_total + bonus_total
         send(chat,
             "💵 𝗠𝗬 𝗘𝗔𝗥𝗡𝗜𝗡𝗚𝗦\n"
             "━━━━━━━━━━━━━━━━━━\n\n"
-            f"💰 Available balance: ₦{int(user['balance']):,}\n\n"
+            f"💰 Available balance: ₦{int(user['balance'] or 0):,}\n\n"
             "📊 𝗘𝗔𝗥𝗡𝗜𝗡𝗚𝗦 𝗕𝗥𝗘𝗔𝗞𝗗𝗢𝗪𝗡\n\n"
             f"📝 Task earnings: ₦{task_total:,}\n\n"
             f"👥 Referral earnings: ₦{referral_total:,}\n\n"
             f"🎁 Bonus earnings: ₦{bonus_total:,}\n\n"
             "━━━━━━━━━━━━━━━━━━\n\n"
             f"🏆 Total earned: ₦{total_earned:,}\n\n"
-            "Note: Total earned is the sum of credited task, referral and bonus rewards. Available balance may be lower after purchases or payout requests.")
+            "Total earned counts credited rewards. Available balance may be lower after purchases or payout requests.")
     except Exception:
-        logging.exception("Could not load earnings for user %s", uid)
-        send(chat, "⚠️ My Earnings couldn't load because the account records could not be read. Please try again later or contact support.")
+        logging.exception("Could not load account earnings for user %s", uid)
+        send(chat, "⚠️ Your account balance could not be read right now. Please try again shortly or contact support.")
 
 def show_vips(chat):
     rows = []
@@ -385,26 +416,25 @@ def start_payout(chat, uid):
                 cur.execute("SELECT balance FROM users WHERE id=%s", (uid,))
                 user = cur.fetchone()
                 if not user:
-                    send(chat, "⚠️ Your account was not found. Send /start and try again.")
+                    send(chat, "⚠️ Your account was not found. Please send /start first.")
                     return
-                balance = int(user['balance'] or 0)
+                balance = int(user.get('balance') or 0)
                 if balance < MIN_WITHDRAWAL:
                     send(chat,
-                        "💸 𝗙𝗨𝗡𝗗 𝗣𝗔𝗬𝗢𝗨\n"
+                        "💸 𝗙𝗨𝗡𝗗 𝗣𝗔𝗬𝗢𝗨𝗧\n"
                         "━━━━━━━━━━━━━━━━━━\n\n"
-                        f"❌ Minimum payout: ₦{MIN_WITHDRAWAL:,}\n\n"
-                        f"💰 Your available balance: ₦{balance:,}\n\n"
-                        f"You need ₦{MIN_WITHDRAWAL - balance:,} more before you can request a payout.")
+                        f"❌ Insufficient funds. Minimum payout: ₦{MIN_WITHDRAWAL:,}.\n\n"
+                        f"💰 Available balance: ₦{balance:,}.\n\n"
+                        f"You need ₦{MIN_WITHDRAWAL - balance:,} more to request a payout.")
                     return
                 cur.execute("SELECT COUNT(*) AS n FROM payouts WHERE user_id=%s AND status='pending'", (uid,))
-                pending_count = int(cur.fetchone()['n'])
-                if pending_count:
-                    send(chat, "⏳ You already have a payout request awaiting admin review. Please wait for it to be processed before creating another request.")
+                if int(cur.fetchone()['n'] or 0):
+                    send(chat, "⏳ You already have a payout request awaiting admin review. Please wait until it is processed.")
                     return
                 cur.execute("SELECT COUNT(*) AS n FROM payouts WHERE user_id=%s AND status='paid'", (uid,))
-                completed_payouts = int(cur.fetchone()['n'])
+                completed_payouts = int(cur.fetchone()['n'] or 0)
                 cur.execute("SELECT COUNT(*) AS n FROM users WHERE referrer=%s", (uid,))
-                invite_count = int(cur.fetchone()['n'])
+                invite_count = int(cur.fetchone()['n'] or 0)
         if completed_payouts > 0 and invite_count < 3:
             send(chat,
                 "👥 𝗥𝗘𝗙𝗘𝗥𝗥𝗔𝗟 𝗥𝗘𝗤𝗨𝗜𝗥𝗘𝗠𝗘𝗡𝗧\n"
@@ -418,13 +448,12 @@ def start_payout(chat, uid):
             "━━━━━━━━━━━━━━━━━━\n\n"
             f"💰 Available balance: ₦{balance:,}\n\n"
             f"📌 Minimum payout: ₦{MIN_WITHDRAWAL:,}\n\n"
-            "1️⃣ Enter the amount you want to withdraw.\n\n"
-            "2️⃣ Enter your account name and account number.\n\n"
-            "3️⃣ Choose Bank transfer, OPay or SmartCash.\n\n"
+            "Enter the amount you want to withdraw.\n\n"
+            "Next, enter your account name and account number, then choose your payout method.\n\n"
             "Your request will be sent to the admin for review. Type /cancel to stop.")
     except Exception:
-        logging.exception("Could not start payout for user %s", uid)
-        send(chat, "⚠️ Fund Payout is temporarily unavailable because the payout records could not be checked. Please try again later.")
+        logging.exception("Fund payout pre-check failed for user %s", uid)
+        send(chat, "⚠️ We couldn't check your payout eligibility just now. No payout was created and no balance was deducted. Please try again shortly.")
 
 def show_transactions(chat, uid):
     with db() as c:
@@ -864,42 +893,49 @@ def buy_plan(chat, uid, key):
     if not plan or key == "free":
         send(chat, "⚠️ Please choose a valid VIP plan.")
         return
-    with db() as c:
-        with c.cursor() as cur:
-            # Conditional UPDATE prevents two rapid taps from spending the same balance.
-            cur.execute("""
-                UPDATE users SET balance=balance-%s, vip_plan=%s, vip_until=%s
-                WHERE id=%s AND balance >= %s
-                RETURNING balance
-            """, (plan["price"], key, datetime.utcnow() + timedelta(days=plan["days"]),
-                  uid, plan["price"]))
-            updated = cur.fetchone()
-            if not updated:
-                cur.execute("SELECT balance FROM users WHERE id=%s", (uid,))
+    try:
+        with db() as c:
+            with c.cursor() as cur:
+                cur.execute("SELECT balance FROM users WHERE id=%s FOR UPDATE", (uid,))
                 user = cur.fetchone()
-                available = int(user["balance"]) if user else 0
-                send(chat,
-                    "❌ 𝗜𝗡𝗦𝗨𝗙𝗙𝗜𝗖𝗜𝗘𝗡𝗧 𝗙𝗨𝗡𝗗𝗦\n\n"
-                    f"Selected plan: {plan['name']}\n"
-                    f"Plan price: ₦{plan['price']:,}\n"
-                    f"Available balance: ₦{available:,}\n"
-                    f"Shortfall: ₦{max(0, plan['price']-available):,}\n\n"
-                    "Please add funds before activating this plan.",
-                    inline([[{"text": "➕ Add Funds", "callback_data": "start_deposit"}],
-                            [{"text": "⬅️ VIP Plans", "callback_data": "back_vips"}]]))
-                return
-            expiry = datetime.utcnow() + timedelta(days=plan["days"])
-            # Balance deduction and transaction record commit together.
-            add_transaction(cur, uid, "membership_purchase", plan["price"],
-                            f"{plan['name']} membership for {plan['days']} days")
-    limit = DAILY_TASK_LIMITS.get(key, 1)
-    send(chat,
-        f"🎉 𝗩𝗜𝗣 𝗔𝗖𝗧𝗜𝗩𝗔𝗧𝗘𝗗\n━━━━━━━━━━━━━━━━━━\n"
-        f"💎 Plan: {plan['name']}\n💳 Paid: ₦{plan['price']:,}\n"
-        f"⏳ Expires: {expiry:%d %b %Y %H:%M} UTC\n"
-        f"📝 Daily writing-task limit: {limit}\n"
-        f"💰 Possible task rewards: up to ₦{limit*TASK_REWARD:,}/day, only for completed and approved tasks.",
-        home_keyboard())
+                if not user:
+                    send(chat, "⚠️ Your account was not found. Please send /start first.")
+                    return
+                available = int(user.get("balance") or 0)
+                price = int(plan["price"])
+                if available < price:
+                    send(chat,
+                        "❌ 𝗜𝗡𝗦𝗨𝗙𝗙𝗜𝗖𝗜𝗘𝗡𝗧 𝗙𝗨𝗡𝗗𝗦\n"
+                        "━━━━━━━━━━━━━━━━━━\n\n"
+                        f"💎 Selected plan: {plan['name']}\n\n"
+                        f"💳 Plan price: ₦{price:,}\n\n"
+                        f"💰 Available balance: ₦{available:,}\n\n"
+                        f"📉 Amount needed: ₦{price - available:,}\n\n"
+                        "Please add funds before activating this plan.",
+                        inline([[{"text": "➕ Add Funds", "callback_data": "start_deposit"}],
+                                [{"text": "⬅️ Back to VIP Plans", "callback_data": "back_vips"}]]))
+                    return
+                expiry = datetime.utcnow() + timedelta(days=plan["days"])
+                cur.execute("""
+                    UPDATE users SET balance=balance-%s, vip_plan=%s, vip_until=%s
+                    WHERE id=%s
+                    RETURNING balance
+                """, (price, key, expiry, uid))
+                if not cur.fetchone():
+                    raise RuntimeError("VIP balance deduction did not update the account")
+                add_transaction(cur, uid, "membership_purchase", price,
+                                f"{plan['name']} membership for {plan['days']} days")
+        limit = DAILY_TASK_LIMITS.get(key, 1)
+        send(chat,
+            f"🎉 𝗩𝗜𝗣 𝗔𝗖𝗧𝗜𝗩𝗔𝗧𝗘𝗗\n━━━━━━━━━━━━━━━━━━\n"
+            f"💎 Plan: {plan['name']}\n💳 Paid: ₦{price:,}\n"
+            f"⏳ Expires: {expiry:%d %b %Y %H:%M} UTC\n"
+            f"📝 Daily writing-task limit: {limit}\n"
+            f"💰 Possible task rewards: up to ₦{limit*TASK_REWARD:,}/day, only for completed and approved tasks.",
+            home_keyboard())
+    except Exception:
+        logging.exception("VIP purchase failed for user %s, plan %s", uid, key)
+        send(chat, "⚠️ We couldn't complete the VIP purchase because the account could not be updated. No purchase confirmation was recorded. Please try again or contact support.")
 
 def admin_callback(data, chat):
     if data.startswith("approve_"):
