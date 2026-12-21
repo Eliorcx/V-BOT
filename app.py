@@ -65,23 +65,33 @@ def answer_callback(query_id, text=""):
     api("answerCallbackQuery", {"callback_query_id": query_id, "text": text})
 
 def home_keyboard():
+    # One control per row keeps the Telegram menu spacious and easy to tap.
     return {"keyboard": [
-        [{"text": "👤 Profile"}, {"text": "💵 My Earnings"}],
-        [{"text": "📋 Tasks"}, {"text": "💎 VIP Plans"}],
-        [{"text": "➕ Add Funds"}, {"text": "💸 Fund Payout"}],
-        [{"text": "📜 Transactions"}, {"text": "🎁 Claim Bonus"}],
-        [{"text": "👥 Refer & Earn"}, {"text": "⚙️ Account Settings"}],
+        [{"text": "👤 Profile"}],
+        [{"text": "💵 My Earnings"}],
+        [{"text": "📋 Tasks"}],
+        [{"text": "💎 VIP Plans"}],
+        [{"text": "➕ Add Funds"}],
+        [{"text": "💸 Fund Payout"}],
+        [{"text": "📜 Transactions"}],
+        [{"text": "🎁 Claim Bonus"}],
+        [{"text": "👥 Refer & Earn"}],
+        [{"text": "⚙️ Account Settings"}],
         [{"text": "🆘 Support"}]
-    ], "resize_keyboard": True}
+    ], "resize_keyboard": True, "is_persistent": True}
 
 def admin_keyboard():
     return {"keyboard": [
-        [{"text": "📊 Dashboard"}, {"text": "➕ Add Task"}],
-        [{"text": "📥 Pending Proofs"}, {"text": "💳 Pending Deposits"}],
-        [{"text": "💸 Pending Payouts"}, {"text": "👥 Users"}],
-        [{"text": "🎁 Set Daily Bonus"}, {"text": "📣 Broadcast"}],
+        [{"text": "📊 Dashboard"}],
+        [{"text": "➕ Add Task"}],
+        [{"text": "📥 Pending Proofs"}],
+        [{"text": "💳 Pending Deposits"}],
+        [{"text": "💸 Pending Payouts"}],
+        [{"text": "👥 Users"}],
+        [{"text": "🎁 Set Daily Bonus"}],
+        [{"text": "📣 Broadcast"}],
         [{"text": "🏠 Home"}]
-    ], "resize_keyboard": True}
+    ], "resize_keyboard": True, "is_persistent": True}
 
 def inline(rows):
     return {"inline_keyboard": rows}
@@ -260,20 +270,38 @@ def show_profile(chat, uid):
                f"Registered: {u['joined']:%d %b %Y}\nMembership: {plan}\nExpires: {expiry}")
 
 def show_earnings(chat, uid):
-    u = get_user(uid)
+    """Build earnings from the transaction ledger so old balances/counters remain visible."""
     with connect() as c:
         with c.cursor() as cur:
-            cur.execute("SELECT COALESCE(SUM(amount),0) AS total FROM transactions WHERE user_id=%s AND kind='referral_bonus'", (uid,))
-            referrals = cur.fetchone()["total"]
-            cur.execute("SELECT COALESCE(SUM(amount),0) AS total FROM transactions WHERE user_id=%s AND kind='daily_bonus'", (uid,))
-            bonuses = cur.fetchone()["total"]
-    total = int(u["total_task_rewards"] or 0) + int(referrals or 0) + int(bonuses or 0)
-    send(chat, f"💵 𝗠𝗬 𝗘𝗔𝗥𝗡𝗜𝗡𝗚𝗦\n\n"
-        f"💰 Available balance: ₦{u['balance']:,}\n"
-        f"📝 Task earnings: ₦{u['total_task_rewards']:,}\n"
+            cur.execute("SELECT balance,total_task_rewards FROM users WHERE id=%s", (uid,))
+            u = cur.fetchone()
+            if not u:
+                send(chat, "⚠️ Your account was not found. Send /start and try again.")
+                return
+            cur.execute("""
+                SELECT
+                    COALESCE(SUM(CASE WHEN kind='task_reward' THEN amount ELSE 0 END),0) AS tasks,
+                    COALESCE(SUM(CASE WHEN kind='referral_bonus' THEN amount ELSE 0 END),0) AS referrals,
+                    COALESCE(SUM(CASE WHEN kind='daily_bonus' THEN amount ELSE 0 END),0) AS bonuses
+                FROM transactions WHERE user_id=%s
+            """, (uid,))
+            totals = cur.fetchone()
+    # Keep historical totals visible if an older deployment stored the counter
+    # before transaction-ledger entries were added.
+    tasks = max(int(totals["tasks"] or 0), int(u["total_task_rewards"] or 0))
+    referrals = int(totals["referrals"] or 0)
+    bonuses = int(totals["bonuses"] or 0)
+    total = tasks + referrals + bonuses
+    send(chat,
+        "💵 𝗠𝗬 𝗘𝗔𝗥𝗡𝗜𝗡𝗚𝗦\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        f"💰 Available balance: ₦{int(u['balance']):,}\n\n"
+        "📊 𝗘𝗔𝗥𝗡𝗜𝗡𝗚𝗦 𝗕𝗥𝗘𝗔𝗞𝗗𝗢𝗪𝗡\n"
+        f"📝 Task earnings: ₦{tasks:,}\n"
         f"👥 Referral earnings: ₦{referrals:,}\n"
         f"🎁 Bonus earnings: ₦{bonuses:,}\n"
-        f"📊 Total earned: ₦{total:,}")
+        "━━━━━━━━━━━━━━━━━━\n"
+        f"🏆 Total earned: ₦{total:,}")
 
 def show_vips(chat):
     rows = []
@@ -282,13 +310,14 @@ def show_vips(chat):
             continue
         rows.append([{"text": f"💎 {p['name']} — ₦{p['price']:,}", "callback_data": f"vip_{key}"}])
     rows.append([{"text": "⬅️ Back", "callback_data": "back_home"}])
-    lines = ["💎 𝗩𝗜𝗣 𝗣𝗟𝗔𝗡𝗦", "", "Daily writing-task limits:"]
+    lines = ["💎 𝗩𝗜𝗣 𝗣𝗟𝗔𝗡𝗦", "━━━━━━━━━━━━━━━━━━", "Daily writing-task limits:"]
     for k, p in VIP_PLANS.items():
         if k == "free": continue
         limit = DAILY_TASK_LIMITS[k]
-        lines.append(f"\n{p['name']} — ₦{p['price']:,} / {p['days']} days\n"
+        lines.append(f"\n━━━━━━━━━━━━━━━━━━\n💎 {p['name']}\n"
+                     f"💳 Price: ₦{p['price']:,}\n⏳ Duration: {p['days']} days\n"
                      f"📝 Tasks per day: {limit}\n"
-                     f"💵 Possible reward at ₦{TASK_REWARD} per approved task: up to ₦{limit*TASK_REWARD:,}/day\n"
+                     f"💵 Possible approved-task rewards: up to ₦{limit*TASK_REWARD:,}/day\n"
                      f"⭐ {p['perks']}")
     lines.append("\nRewards depend on completing valid tasks and admin approval; they are not automatic or guaranteed.")
     send(chat, "\n".join(lines), inline(rows))
@@ -333,8 +362,10 @@ def start_payout(chat, uid):
                    f"Your available balance: ₦{(u['balance'] if u else 0):,}")
         return
     set_state(uid, "payout_amount")
-    send(chat, f"💸 𝗙𝗨𝗡𝗗 𝗣𝗔𝗬𝗢𝗨𝗧\n\nAvailable balance: ₦{u['balance']:,}\n"
-               f"Minimum withdrawal: ₦{MIN_WITHDRAWAL:,}\n\nEnter the amount you want to withdraw:")
+    send(chat, f"💸 𝗙𝗨𝗡𝗗 𝗣𝗔𝗬𝗢𝗨𝗧\n━━━━━━━━━━━━━━━━━━\n"
+               f"💰 Available balance: ₦{u['balance']:,}\n"
+               f"📌 Minimum withdrawal: ₦{MIN_WITHDRAWAL:,}\n\n"
+               "Enter the amount you want to withdraw. Type /cancel to stop.")
 
 def show_transactions(chat, uid):
     with connect() as c:
@@ -387,7 +418,7 @@ def handle_text(message):
         if not member_check(uid):
             ask_to_join(chat)
         else:
-            send(chat, "🌟 Welcome to VIP BOT!\nChoose an option below.", home_keyboard())
+            send(chat, "🌟 𝗪𝗘𝗟𝗖𝗢𝗠𝗘 𝗧𝗢 𝗩𝗜𝗣 𝗕𝗢𝗧!\n━━━━━━━━━━━━━━━━━━\nChoose an option below:", home_keyboard())
         return
 
     if uid == ADMIN_ID and text == "/admin":
@@ -410,13 +441,24 @@ def handle_text(message):
             send(chat, "✅ Reply delivered." if copied.get("ok") else "❌ Could not deliver reply.")
             return
 
-    if uid == ADMIN_ID and handle_admin_state(message):
+    menu_commands = {
+        "👤 Profile", "💵 My Earnings", "📋 Tasks", "📋 Task", "💎 VIP Plans",
+        "➕ Add Funds", "💸 Fund Payout", "📜 Transactions", "🎁 Claim Bonus",
+        "👥 Refer & Earn", "⚙️ Account Settings", "🆘 Support",
+        "📊 Dashboard", "➕ Add Task", "📥 Pending Proofs", "💳 Pending Deposits",
+        "💸 Pending Payouts", "👥 Users", "🎁 Set Daily Bonus", "📣 Broadcast", "🏠 Home"
+    }
+    # A menu tap must always navigate, even if a previous input flow was left open.
+    if uid == ADMIN_ID and text not in menu_commands and handle_admin_state(message):
         return
 
     if not user_allowed(uid, chat):
         return
 
     state = get_state(uid)
+    if state["state"] and text in menu_commands:
+        clear_state(uid)
+        state = {"state": "", "data": ""}
     if state["state"]:
         handle_user_state(message, state)
         return
@@ -425,7 +467,7 @@ def handle_text(message):
         show_profile(chat, uid)
     elif text == "💵 My Earnings":
         show_earnings(chat, uid)
-    elif text == "📋 Tasks":
+    elif text in ("📋 Tasks", "📋 Task"):
         show_tasks(chat, uid)
     elif text == "💎 VIP Plans":
         show_vips(chat)
@@ -612,6 +654,10 @@ def handle_callback(q):
         clear_state(uid)
         send(chat, "🏠 Main menu", home_keyboard())
         return
+    if data == "start_deposit":
+        if uid == ADMIN_ID or user_allowed(uid, chat):
+            start_deposit(chat, uid)
+        return
     if data == "edit_payout":
         set_state(uid, "settings_account_name")
         send(chat, "👤 Enter the account holder's full name:")
@@ -693,30 +739,56 @@ def handle_callback(q):
             inline([[{"text":"✅ Mark paid","callback_data":f"paydone_{payout_id}"},{"text":"❌ Decline & refund","callback_data":f"payreject_{payout_id}"}]]))
         send(chat, f"✅ Withdrawal request submitted.\n\n💵 Amount: ₦{amount:,}\n👤 Account name: {name}\n🔢 Account number: {number}\n🏦 Method: {method}\n\nYour request is pending admin review.")
         return
-    if uid != ADMIN_ID:
-        if data.startswith("buy_") and user_allowed(uid, chat):
+    if data.startswith("buy_"):
+        # The admin account can also use the user-facing menu for testing.
+        if uid == ADMIN_ID or user_allowed(uid, chat):
             buy_plan(chat, uid, data[4:])
+        return
+    if uid != ADMIN_ID:
         return
     admin_callback(data, chat)
 
 def buy_plan(chat, uid, key):
     plan = VIP_PLANS.get(key)
     if not plan or key == "free":
+        send(chat, "⚠️ Please choose a valid VIP plan.")
         return
     with connect() as c:
         with c.cursor() as cur:
-            cur.execute("SELECT balance FROM users WHERE id=%s FOR UPDATE", (uid,))
-            u = cur.fetchone()
-            if not u or u["balance"] < plan["price"]:
-                send(chat, "❌ Insufficient balance. Please add funds first.")
+            # Conditional UPDATE prevents two rapid taps from spending the same balance.
+            cur.execute("""
+                UPDATE users SET balance=balance-%s, vip_plan=%s, vip_until=%s
+                WHERE id=%s AND balance >= %s
+                RETURNING balance
+            """, (plan["price"], key, datetime.utcnow() + timedelta(days=plan["days"]),
+                  uid, plan["price"]))
+            updated = cur.fetchone()
+            if not updated:
+                cur.execute("SELECT balance FROM users WHERE id=%s", (uid,))
+                user = cur.fetchone()
+                available = int(user["balance"]) if user else 0
+                send(chat,
+                    "❌ 𝗜𝗡𝗦𝗨𝗙𝗙𝗜𝗖𝗜𝗘𝗡𝗧 𝗙𝗨𝗡𝗗𝗦\n\n"
+                    f"Selected plan: {plan['name']}\n"
+                    f"Plan price: ₦{plan['price']:,}\n"
+                    f"Available balance: ₦{available:,}\n"
+                    f"Shortfall: ₦{max(0, plan['price']-available):,}\n\n"
+                    "Please add funds before activating this plan.",
+                    inline([[{"text": "➕ Add Funds", "callback_data": "start_deposit"}],
+                            [{"text": "⬅️ VIP Plans", "callback_data": "back_vips"}]]))
                 return
             expiry = datetime.utcnow() + timedelta(days=plan["days"])
-            cur.execute("UPDATE users SET balance=balance-%s,vip_plan=%s,vip_until=%s WHERE id=%s",
-                        (plan["price"], key, expiry, uid))
-            add_transaction(cur, uid, "membership_purchase", plan["price"], f"{plan['name']} membership for {plan['days']} days")
+            # Balance deduction and transaction record commit together.
+            add_transaction(cur, uid, "membership_purchase", plan["price"],
+                            f"{plan['name']} membership for {plan['days']} days")
     limit = DAILY_TASK_LIMITS.get(key, 1)
-    send(chat, f"🎉 {plan['name']} activated successfully!\n\n⏳ Expires: {expiry:%d %b %Y %H:%M} UTC\n"
-               f"📝 Daily writing-task limit: {limit}\n⭐ Benefits: {plan['perks']}")
+    send(chat,
+        f"🎉 𝗩𝗜𝗣 𝗔𝗖𝗧𝗜𝗩𝗔𝗧𝗘𝗗\n━━━━━━━━━━━━━━━━━━\n"
+        f"💎 Plan: {plan['name']}\n💳 Paid: ₦{plan['price']:,}\n"
+        f"⏳ Expires: {expiry:%d %b %Y %H:%M} UTC\n"
+        f"📝 Daily writing-task limit: {limit}\n"
+        f"💰 Possible task rewards: up to ₦{limit*TASK_REWARD:,}/day, only for completed and approved tasks.",
+        home_keyboard())
 
 def admin_callback(data, chat):
     if data.startswith("approve_"):
