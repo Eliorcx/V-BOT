@@ -39,7 +39,7 @@ VIP_PLANS = {
 TASK_REWARD = 40
 DAILY_TASK_LIMIT = 1
 MIN_WITHDRAWAL = 500
-CHANNELS = ["@bosssmt", "@bozzmtfas", "@Elior_updates"]
+CHANNELS = ["@Elior_updates"]
 
 def connect():
     return psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor)
