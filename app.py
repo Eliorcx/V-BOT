@@ -1,6 +1,9 @@
 
 import os
 import logging
+import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import BoundedSemaphore
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -135,6 +138,11 @@ NIGERIAN_BANKS = [
 _db_pool = None
 _db_pool_lock = Lock()
 _http_local = local()
+
+# Telegram webhooks should be acknowledged quickly. Actual bot work runs in
+# background workers so Telegram does not wait for database/API operations.
+_update_executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="vip-update")
+_update_slots = BoundedSemaphore(300)
 
 
 def _get_db_pool():
@@ -2753,10 +2761,8 @@ def health():
     return "VIP BOT is running.", 200
 
 
-@app.post("/webhook/" + WEBHOOK_SECRET)
-def webhook():
-    update = request.get_json(silent=True) or {}
-
+def _process_update(update):
+    started = time.monotonic()
     try:
         if "message" in update:
             message = update["message"]
@@ -2767,16 +2773,13 @@ def webhook():
             handle_callback(update["callback_query"])
 
     except Exception:
-        logging.exception("Webhook update failed")
-
+        logging.exception("Background webhook update failed")
         message = update.get("message") or {}
         chat = (message.get("chat") or {}).get("id")
-
         callback = update.get("callback_query") or {}
         callback_chat = (
             (callback.get("message") or {}).get("chat") or {}
         ).get("id")
-
         target_chat = chat or callback_chat
         if target_chat:
             send(
@@ -2784,8 +2787,30 @@ def webhook():
                 "⚠️ Something went wrong while processing that request. "
                 "Please try again. If the problem continues, contact support."
             )
+    finally:
+        elapsed = time.monotonic() - started
+        logging.info("Update processed in %.3fs", elapsed)
+        _update_slots.release()
 
-    return jsonify(ok=True)
+
+@app.post("/webhook/" + WEBHOOK_SECRET)
+def webhook():
+    update = request.get_json(silent=True) or {}
+
+    # If the local queue is full, return 503 so Telegram can retry instead of
+    # silently dropping the update. Otherwise acknowledge immediately.
+    if not _update_slots.acquire(blocking=False):
+        logging.warning("Webhook queue full; asking Telegram to retry")
+        return jsonify(ok=False, retry=True), 503
+
+    try:
+        _update_executor.submit(_process_update, update)
+    except Exception:
+        _update_slots.release()
+        logging.exception("Could not queue Telegram update")
+        return jsonify(ok=False), 503
+
+    return jsonify(ok=True, queued=True), 200
 
 
 # =========================================================
