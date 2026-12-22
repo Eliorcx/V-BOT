@@ -92,6 +92,7 @@ DAILY_TASK_LIMITS = {
 }
 
 TASK_REWARD = 14
+JOIN_REFERRAL_REWARD = 20
 REFERRAL_REWARD = 200
 MIN_WITHDRAWAL = 500
 MAX_WITHDRAWAL = 15000
@@ -224,6 +225,13 @@ def init_db():
         task_id INTEGER NOT NULL REFERENCES tasks(id),
         created TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
         PRIMARY KEY(user_id,task_date)
+    );
+
+    CREATE TABLE IF NOT EXISTS referral_join_rewards (
+        referred_user_id BIGINT PRIMARY KEY REFERENCES users(id),
+        referrer_id BIGINT NOT NULL REFERENCES users(id),
+        amount BIGINT NOT NULL DEFAULT 20,
+        created TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
 
     CREATE TABLE IF NOT EXISTS referral_rewards (
@@ -609,13 +617,34 @@ def register(tg_user, start_arg=""):
                 ))
 
     if new_referrer:
-        send(
-            new_referrer,
-            "🎉 New referral joined!\n\n"
-            f"A new user joined using your invite link (ID: {uid}).\n\n"
-            "🎁 Your ₦200 referral reward will be credited automatically "
-            "once this user purchases a VIP plan."
-        )
+        join_reward_credited = False
+        with db() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO referral_join_rewards(referred_user_id,referrer_id,amount)
+                    VALUES(%s,%s,%s)
+                    ON CONFLICT(referred_user_id) DO NOTHING
+                    RETURNING referrer_id
+                """, (uid, new_referrer, JOIN_REFERRAL_REWARD))
+                join_reward_credited = bool(cur.fetchone())
+                if join_reward_credited:
+                    cur.execute(
+                        "UPDATE users SET balance=balance+%s WHERE id=%s",
+                        (JOIN_REFERRAL_REWARD, new_referrer)
+                    )
+                    add_transaction(
+                        cur, new_referrer, "referral_bonus", JOIN_REFERRAL_REWARD,
+                        f"Referral join reward: user {uid} joined"
+                    )
+        if join_reward_credited:
+            send(
+                new_referrer,
+                "🎉 New referral joined!\n\n"
+                f"A new user joined using your invite link (ID: {uid}).\n\n"
+                "₦20 has been added to your balance.\n"
+                "🎁 You will receive an additional ₦200 when this user "
+                "purchases a VIP plan."
+            )
 
 
 def missing_channels(uid):
@@ -903,7 +932,7 @@ def buy_plan(chat, uid, key):
             referral_credit_to,
             "🎉 𝗥𝗘𝗙𝗘𝗥𝗥𝗔𝗟 𝗥𝗘𝗪𝗔𝗥𝗗 𝗖𝗥𝗘𝗗𝗜𝗧𝗘𝗗\n\n"
             f"Your referral (user ID: {uid}) purchased {plan['name']}.\n\n"
-            "₦200 has been added to your balance."
+            "₦200 has been added to your balance. Your total reward for this referral is now ₦220."
         )
 
     send(
