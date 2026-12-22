@@ -62,7 +62,7 @@ CHANNELS = [
         "required": True
     },
     {
-        "name": "Support (Optional)",
+        "name": "Support",
         "chat_id": SUPPORT_ID,
         "url": "https://t.me/+LpkNFHo2DXxlMTY0",
         "required": False
@@ -195,6 +195,7 @@ def init_db():
         total_task_rewards BIGINT NOT NULL DEFAULT 0,
         joined TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
         referrer BIGINT,
+        membership_verified BOOLEAN NOT NULL DEFAULT FALSE,
         vip_plan TEXT NOT NULL DEFAULT 'free',
         vip_until TIMESTAMP,
         blocked BOOLEAN NOT NULL DEFAULT FALSE,
@@ -282,6 +283,14 @@ def init_db():
         added_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
 
+    CREATE TABLE IF NOT EXISTS payout_referrals (
+        payout_id BIGINT NOT NULL REFERENCES payouts(id) ON DELETE CASCADE,
+        referred_user_id BIGINT NOT NULL REFERENCES users(id),
+        PRIMARY KEY (payout_id, referred_user_id),
+        UNIQUE (referred_user_id)
+    );
+
+    ALTER TABLE users ADD COLUMN IF NOT EXISTS membership_verified BOOLEAN NOT NULL DEFAULT FALSE;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS total_task_rewards BIGINT NOT NULL DEFAULT 0;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS referrer BIGINT;
     ALTER TABLE users ADD COLUMN IF NOT EXISTS vip_plan TEXT NOT NULL DEFAULT 'free';
@@ -600,7 +609,10 @@ def member_check(uid):
 def ask_to_join(chat, uid):
     rows = [
         [{
-            "text": f"📢 Join {channel['name']}",
+            "text": (
+                "Support" if channel["name"] == "Support"
+                else f"📢 Join {channel['name']}"
+            ),
             "url": channel["url"]
         }]
         for channel in CHANNELS
@@ -1098,8 +1110,16 @@ def start_payout(chat, uid):
             completed = cur.fetchone()["n"]
 
             cur.execute("""
-                SELECT COUNT(*) AS n FROM users
-                WHERE referrer=%s
+                SELECT COUNT(*) AS n
+                FROM users u
+                WHERE u.referrer=%s
+                  AND u.membership_verified=TRUE
+                  AND NOT EXISTS (
+                      SELECT 1 FROM payout_referrals pr
+                      JOIN payouts p ON p.id=pr.payout_id
+                      WHERE pr.referred_user_id=u.id
+                        AND p.status IN ('pending','paid')
+                  )
             """, (uid,))
             referrals = cur.fetchone()["n"]
 
@@ -1107,8 +1127,9 @@ def start_payout(chat, uid):
         send(
             chat,
             "👥 𝗥𝗘𝗙𝗘𝗥𝗥𝗔𝗟 𝗥𝗘𝗤𝗨𝗜𝗥𝗘𝗠𝗘𝗡𝗧\n\n"
-            "You need 3 referrals before requesting another payout.\n\n"
-            f"Referrals: {referrals}/3"
+            "For every withdrawal after your first paid withdrawal, "
+            "you need 3 new verified referrals.\n\n"
+            f"Available verified referrals: {referrals}/3"
         )
         return
 
@@ -1206,6 +1227,30 @@ def submit_payout(uid, chat, method):
                 send(chat, "You already have a pending payout request.")
                 return
 
+            cur.execute("SELECT COUNT(*) AS n FROM payouts WHERE user_id=%s AND status='paid'", (uid,))
+            prior_paid = cur.fetchone()["n"]
+            referral_ids = []
+            if prior_paid > 0:
+                cur.execute("""
+                    SELECT u.id
+                    FROM users u
+                    WHERE u.referrer=%s AND u.membership_verified=TRUE
+                      AND NOT EXISTS (
+                          SELECT 1 FROM payout_referrals pr
+                          JOIN payouts p ON p.id=pr.payout_id
+                          WHERE pr.referred_user_id=u.id
+                            AND p.status IN ('pending','paid')
+                      )
+                    ORDER BY u.joined,u.id
+                    LIMIT 3 FOR UPDATE OF u
+                """, (uid,))
+                referral_ids = [r["id"] for r in cur.fetchall()]
+                if len(referral_ids) < 3:
+                    conn.rollback()
+                    clear_state(uid)
+                    send(chat, f"You need 3 new verified referrals for this withdrawal. Available: {len(referral_ids)}/3. Please start again after verifying more referrals.")
+                    return
+
             cur.execute("""
                 UPDATE users
                 SET balance=balance-%s,payout_method=%s,
@@ -1219,6 +1264,12 @@ def submit_payout(uid, chat, method):
                 RETURNING id
             """, (uid, amount, method, name.strip(), number))
             payout_id = cur.fetchone()["id"]
+
+            for referral_id in referral_ids:
+                cur.execute("""
+                    INSERT INTO payout_referrals(payout_id,referred_user_id)
+                    VALUES(%s,%s)
+                """, (payout_id, referral_id))
 
             add_transaction(
                 cur, uid, "payout_reserved", amount,
@@ -1354,50 +1405,41 @@ def save_support_message(message_id, uid):
 
 
 def send_support_message(message, uid, chat):
-    destinations = [SUPPORT_ID] + [
-        admin_id for admin_id in all_admin_ids()
-        if admin_id != SUPPORT_ID
-    ]
-
-    delivered_to = None
-    forwarded_id = None
+    destinations = list(dict.fromkeys([SUPPORT_ID, *sorted(all_admin_ids())]))
+    delivered = 0
 
     for destination in destinations:
-        result = api("forwardMessage", {
+        forwarded = api("forwardMessage", {
             "chat_id": destination,
             "from_chat_id": chat,
             "message_id": message["message_id"]
         })
+        if not forwarded.get("ok"):
+            logging.warning("Support forward failed for destination %s: %s", destination, forwarded)
+            continue
 
-        if result.get("ok"):
-            delivered_to = destination
-            forwarded_id = result["result"]["message_id"]
-            break
-
-    clear_state(uid)
-
-    if not delivered_to:
-        send(chat, "⚠️ We couldn't deliver your message. Please try again later.")
-        return
-
-    header = send(
-        delivered_to,
-        "🆘 𝗦𝗨𝗣𝗣𝗢𝗥𝗧 𝗠𝗘𝗦𝗦𝗔𝗚𝗘\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-        f"👤 User ID: {uid}\n\n"
-        "Use the button below to reply directly.",
-        inline([[
-            {"text": "✉️ Reply to user", "callback_data": f"supportreply_{uid}"}
-        ]])
-    )
-
-    if header.get("ok"):
-        save_support_message(header["result"]["message_id"], uid)
-
-    if forwarded_id:
+        delivered += 1
+        forwarded_id = forwarded["result"]["message_id"]
         save_support_message(forwarded_id, uid)
 
-    send(chat, "✅ Your message has been sent to support. The team will reply here.")
+        header = send(
+            destination,
+            "🆘 𝗦𝗨𝗣𝗣𝗢𝗥𝗧 𝗠𝗘𝗦𝗦𝗔𝗚𝗘\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            f"👤 User ID: {uid}\n\n"
+            "Reply directly to the forwarded message or use the button below.",
+            inline([[
+                {"text": "✉️ Reply to user", "callback_data": f"supportreply_{uid}"}
+            ]])
+        )
+        if header.get("ok"):
+            save_support_message(header["result"]["message_id"], uid)
+
+    clear_state(uid)
+    if delivered:
+        send(chat, "✅ Your message has been sent to the support team and administrators. They can reply here.")
+    else:
+        send(chat, "⚠️ We couldn't deliver your message to support. Please try again later.")
 
 
 # =========================================================
@@ -1726,6 +1768,7 @@ def handle_admin_state(message):
                 row = cur.fetchone()
 
                 if row:
+                    cur.execute("DELETE FROM payout_referrals WHERE payout_id=%s", (record_id,))
                     cur.execute("""
                         UPDATE users SET balance=balance+%s WHERE id=%s
                     """, (row["amount"], row["user_id"]))
@@ -2282,7 +2325,12 @@ def handle_callback(query):
 
     if data == "check_membership":
         if member_check(uid):
-            send(chat, "✅ Membership verified. Welcome!", main_keyboard(uid))
+            with db() as conn:
+                with conn.cursor() as cur:
+                    cur.execute("UPDATE users SET membership_verified=TRUE WHERE id=%s", (uid,))
+            # Membership completion always opens the ordinary user menu.
+            # Admins must explicitly send /admin to open the admin panel.
+            send(chat, "✅ Membership verified. Welcome!", home_keyboard())
         else:
             ask_to_join(chat, uid)
         return
@@ -2496,7 +2544,25 @@ def handle_text(message):
     chat_info = message.get("chat") or {}
     chat = chat_info.get("id")
 
+    # Allow administrators to reply to support tickets directly in the
+    # configured support group. Other group messages remain ignored.
     if chat_info.get("type") != "private":
+        if is_admin(uid) and message.get("reply_to_message"):
+            replied_id = message["reply_to_message"].get("message_id")
+            with db() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT user_id FROM support_messages WHERE admin_message_id=%s",
+                        (replied_id,)
+                    )
+                    ticket = cur.fetchone()
+            if ticket:
+                copied = api("copyMessage", {
+                    "chat_id": ticket["user_id"],
+                    "from_chat_id": chat,
+                    "message_id": message["message_id"]
+                })
+                send(chat, "✅ Support reply delivered." if copied.get("ok") else "❌ Could not deliver the reply.")
         return
 
     text = message.get("text", "").strip()
@@ -2629,7 +2695,7 @@ def handle_text(message):
         with db() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT COUNT(*) AS n FROM users WHERE referrer=%s",
+                    "SELECT COUNT(*) AS n FROM users WHERE referrer=%s AND membership_verified=TRUE",
                     (uid,)
                 )
                 count = cur.fetchone()["n"]
