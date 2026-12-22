@@ -7,6 +7,9 @@ from decimal import Decimal, InvalidOperation
 
 import requests
 import psycopg2
+from psycopg2.pool import ThreadedConnectionPool
+from requests.adapters import HTTPAdapter
+from threading import Lock, local
 from psycopg2.extras import RealDictCursor
 from flask import Flask, request, jsonify
 
@@ -43,18 +46,29 @@ PAYMENT_INSTRUCTIONS = os.environ.get(
     "SmartCash: 9077729199\nAccount name: Kash Cash"
 )
 
+# All three channels are displayed on /start. Only Developer and Sponsor
+# are required for access; Support is optional.
 CHANNELS = [
     {
         "name": "Developer",
         "chat_id": "@vip_bot_officials",
-        "url": "https://t.me/vip_bot_officials"
+        "url": "https://t.me/vip_bot_officials",
+        "required": True
     },
     {
         "name": "Sponsor",
         "chat_id": "@Elior_updates",
-        "url": "https://t.me/Elior_updates"
+        "url": "https://t.me/Elior_updates",
+        "required": True
+    },
+    {
+        "name": "Support (Optional)",
+        "chat_id": SUPPORT_ID,
+        "url": "https://t.me/+LpkNFHo2DXxlMTY0",
+        "required": False
     }
 ]
+REQUIRED_CHANNELS = [channel for channel in CHANNELS if channel["required"]]
 
 VIP_PLANS = {
     "free": {
@@ -115,25 +129,60 @@ NIGERIAN_BANKS = [
 
 
 # =========================================================
-# DATABASE
+# PERFORMANCE: REUSE DATABASE AND HTTP CONNECTIONS
 # =========================================================
 
+_db_pool = None
+_db_pool_lock = Lock()
+_http_local = local()
+
+
+def _get_db_pool():
+    global _db_pool
+    if _db_pool is None:
+        with _db_pool_lock:
+            if _db_pool is None:
+                _db_pool = ThreadedConnectionPool(
+                    1, 8,
+                    DATABASE_URL,
+                    cursor_factory=RealDictCursor,
+                    connect_timeout=5,
+                    keepalives=1,
+                    keepalives_idle=30,
+                    keepalives_interval=10,
+                    keepalives_count=3
+                )
+    return _db_pool
+
+
 def connect():
-    return psycopg2.connect(
-        DATABASE_URL,
-        cursor_factory=RealDictCursor,
-        connect_timeout=10
-    )
+    return _get_db_pool().getconn()
 
 
 @contextmanager
 def db():
-    conn = connect()
+    pool = _get_db_pool()
+    conn = pool.getconn()
     try:
         with conn:
             yield conn
     finally:
-        conn.close()
+        pool.putconn(conn, close=bool(conn.closed))
+
+
+def _http_session():
+    session = getattr(_http_local, "session", None)
+    if session is None:
+        session = requests.Session()
+        adapter = HTTPAdapter(
+            pool_connections=10,
+            pool_maxsize=20,
+            max_retries=0
+        )
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        _http_local.session = session
+    return session
 
 
 def init_db():
@@ -317,7 +366,7 @@ def api(method, payload=None):
                 if field in payload:
                     payload[field] = format_content(payload[field])
 
-        response = requests.post(
+        response = _http_session().post(
             f"{BOT_API}/{method}",
             json=payload,
             timeout=(5, 12)
@@ -526,7 +575,7 @@ def register(tg_user, start_arg=""):
 def missing_channels(uid):
     missing = []
 
-    for channel in CHANNELS:
+    for channel in REQUIRED_CHANNELS:
         result = api("getChatMember", {
             "chat_id": channel["chat_id"],
             "user_id": uid
@@ -549,35 +598,25 @@ def member_check(uid):
 
 
 def ask_to_join(chat, uid):
-    missing = missing_channels(uid)
-    if not missing:
-        send(chat, "✅ Membership verified.", main_keyboard(uid))
-        return
-
     rows = [
         [{
             "text": f"📢 Join {channel['name']}",
             "url": channel["url"]
         }]
-        for channel in missing
+        for channel in CHANNELS
     ]
     rows.append([{
-        "text": "✅ Check membership",
+        "text": "✅ I have joined — Check membership",
         "callback_data": "check_membership"
     }])
 
-    names = "\n".join(
-        f"{i}. {channel['name']}"
-        for i, channel in enumerate(missing, 1)
-    )
-
     send(
         chat,
-        "🔒 𝗝𝗢𝗜𝗡 𝗥𝗘𝗤𝗨𝗜𝗥𝗘𝗠𝗘𝗡𝗧\n"
+        "🔒 𝗝𝗢𝗜𝗡 𝗖𝗛𝗔𝗡𝗡𝗘𝗟𝗦\n"
         "━━━━━━━━━━━━━━━━━━\n\n"
-        "Please join the remaining required channels:\n\n"
-        f"{names}\n\n"
-        "After joining, tap Check membership.",
+        "Please join the Developer and Sponsor channels to access the bot.\n\n"
+        "Support is optional — joining it is not required.\n\n"
+        "After joining the required channels, tap the button below.",
         inline(rows)
     )
 
@@ -2467,18 +2506,10 @@ def handle_text(message):
         start_arg = parts[1] if len(parts) > 1 else ""
 
         register(tg_user, start_arg)
-
-        if not member_check(uid):
-            ask_to_join(chat, uid)
-            return
-
         clear_state(uid)
-        send(
-            chat,
-            "🌟 𝗪𝗘𝗟𝗖𝗢𝗠𝗘 𝗧𝗢 𝗩𝗜𝗣 𝗕𝗢𝗧!\n"
-            "━━━━━━━━━━━━━━━━━━\n\nChoose an option below:",
-            main_keyboard(uid)
-        )
+        # Every /start shows all three channels. The check button opens
+        # the main menu once the two required channels are joined.
+        ask_to_join(chat, uid)
         return
 
     if text == "/admin":
