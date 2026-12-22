@@ -53,11 +53,6 @@ CHANNELS = [
         "name": "Sponsor",
         "chat_id": "@Elior_updates",
         "url": "https://t.me/Elior_updates"
-    },
-    {
-        "name": "Support",
-        "chat_id": SUPPORT_ID,
-        "url": "https://t.me/+LpkNFHo2DXxlMTY0"
     }
 ]
 
