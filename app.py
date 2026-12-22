@@ -5,7 +5,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import BoundedSemaphore
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from decimal import Decimal, InvalidOperation
 
 import requests
@@ -74,48 +75,41 @@ CHANNELS = [
 REQUIRED_CHANNELS = [channel for channel in CHANNELS if channel["required"]]
 
 VIP_PLANS = {
-    "free": {
-        "name": "FREE",
-        "price": 0,
-        "days": 0,
-        "perks": "Standard access"
-    },
-    "vip1": {
-        "name": "VIP 1",
-        "price": 500,
-        "days": 8,
-        "perks": "Up to 3 writing tasks per day"
-    },
-    "vip2": {
-        "name": "VIP 2",
-        "price": 1000,
-        "days": 8,
-        "perks": "Up to 6 writing tasks per day"
-    },
-    "vip3": {
-        "name": "VIP 3",
-        "price": 1500,
-        "days": 8,
-        "perks": "Up to 9 writing tasks per day"
-    },
-    "vip4": {
-        "name": "VIP 4",
-        "price": 2000,
-        "days": 8,
-        "perks": "Up to 12 writing tasks per day"
-    }
+    "free": {"name": "FREE", "price": 0, "days": 0, "perks": "1 task per day"},
+    "vip1": {"name": "VIP 1", "price": 500, "days": 8, "perks": "3 tasks per day"},
+    "vip2": {"name": "VIP 2", "price": 1000, "days": 8, "perks": "6 tasks per day"},
+    "vip3": {"name": "VIP 3", "price": 1500, "days": 8, "perks": "9 tasks per day"},
+    "vip4": {"name": "VIP 4", "price": 2000, "days": 8, "perks": "12 tasks per day"},
+    "vip5": {"name": "VIP 5", "price": 5000, "days": 8, "perks": "14 tasks per day"},
+    "vip6": {"name": "VIP 6", "price": 6000, "days": 8, "perks": "16 tasks per day"},
+    "vip7": {"name": "VIP 7", "price": 10000, "days": 8, "perks": "20 tasks per day"},
 }
 
 DAILY_TASK_LIMITS = {
-    "free": 1,
-    "vip1": 3,
-    "vip2": 6,
-    "vip3": 9,
-    "vip4": 12
+    "free": 1, "vip1": 3, "vip2": 6, "vip3": 9,
+    "vip4": 12, "vip5": 14, "vip6": 16, "vip7": 20,
 }
 
-TASK_REWARD = 40
+TASK_REWARD = 14
 MIN_WITHDRAWAL = 500
+MAX_WITHDRAWAL = 15000
+NIGERIA_TZ = ZoneInfo("Africa/Lagos")
+
+
+def nigeria_day_bounds_utc():
+    """Return today's Nigeria-midnight boundaries as naive UTC DB timestamps."""
+    local_now = datetime.now(NIGERIA_TZ)
+    start_local = local_now.replace(hour=0, minute=0, second=0, microsecond=0)
+    end_local = start_local + timedelta(days=1)
+    start_utc = start_local.astimezone(timezone.utc).replace(tzinfo=None)
+    end_utc = end_local.astimezone(timezone.utc).replace(tzinfo=None)
+    return start_utc, end_utc
+
+
+def seconds_until_nigeria_midnight():
+    now = datetime.now(NIGERIA_TZ)
+    tomorrow = (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return max(0, int((tomorrow - now).total_seconds()))
 
 NIGERIAN_BANKS = [
     "Access Bank", "Citibank Nigeria", "Ecobank Nigeria",
@@ -227,7 +221,7 @@ def init_db():
         task_id INTEGER NOT NULL REFERENCES tasks(id),
         photo_id TEXT,
         status TEXT NOT NULL DEFAULT 'awaiting_photo',
-        reward BIGINT NOT NULL DEFAULT 40,
+        reward BIGINT NOT NULL DEFAULT 14,
         reason TEXT,
         created TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
         processed TIMESTAMP
@@ -310,6 +304,9 @@ def init_db():
 
     ALTER TABLE task_submissions ADD COLUMN IF NOT EXISTS reason TEXT;
     ALTER TABLE task_submissions ADD COLUMN IF NOT EXISTS processed TIMESTAMP;
+    ALTER TABLE task_submissions ALTER COLUMN reward SET DEFAULT 14;
+    UPDATE task_submissions SET reward=14
+      WHERE status IN ('awaiting_photo','pending');
 
     ALTER TABLE payouts ADD COLUMN IF NOT EXISTS method TEXT NOT NULL DEFAULT '';
     ALTER TABLE payouts ADD COLUMN IF NOT EXISTS account_name TEXT NOT NULL DEFAULT '';
@@ -478,7 +475,7 @@ def admin_keyboard():
             [{"text": "📊 Dashboard"}, {"text": "➕ Add Task"}],
             [{"text": "➖ Remove Task"}, {"text": "📥 Pending Proofs"}],
             [{"text": "💳 Pending Deposits"}, {"text": "💸 Pending Payouts"}],
-            [{"text": "👥 Users"}, {"text": "🎁 Set Daily Bonus"}],
+            [{"text": "🔎 User Search"}, {"text": "🎁 Set Daily Bonus"}],
             [{"text": "👤 Add Admin"}, {"text": "➖ Remove Admin"}],
             [{"text": "🎁 Referral Bonus"}, {"text": "📣 Broadcast"}],
             [{"text": "🏠 Home"}]
@@ -498,7 +495,7 @@ def menu_commands():
         "📜 Transactions", "🎁 Claim Bonus", "👥 Refer & Earn",
         "⚙️ Account Settings", "🆘 Support", "📊 Dashboard",
         "➕ Add Task", "➖ Remove Task", "📥 Pending Proofs",
-        "💳 Pending Deposits", "💸 Pending Payouts", "👥 Users",
+        "💳 Pending Deposits", "💸 Pending Payouts", "🔎 User Search",
         "🎁 Set Daily Bonus", "👤 Add Admin", "➖ Remove Admin",
         "🎁 Referral Bonus", "📣 Broadcast", "🏠 Home"
     }
@@ -868,14 +865,21 @@ def buy_plan(chat, uid, key):
 # =========================================================
 
 def task_usage(cur, uid):
+    day_start, next_day = nigeria_day_bounds_utc()
     cur.execute("""
         SELECT COUNT(*) AS n
         FROM task_submissions
         WHERE user_id=%s
-          AND created::date=CURRENT_DATE
+          AND created >= %s AND created < %s
           AND status IN ('awaiting_photo','pending','approved')
-    """, (uid,))
+    """, (uid, day_start, next_day))
     return cur.fetchone()["n"]
+
+
+def daily_limit_message():
+    return ("✅ You have successfully completed all your tasks for today. "
+            "Kindly wait until tomorrow. New tasks will be available after "
+            "12:00 AM Nigeria time.")
 
 
 def show_tasks(chat, uid):
@@ -893,7 +897,7 @@ def show_tasks(chat, uid):
             limit = DAILY_TASK_LIMITS.get(plan, 1)
 
             if used >= limit:
-                send(chat, "📋 You've reached today's task limit. Please check again tomorrow.")
+                send(chat, daily_limit_message())
                 return
 
             cur.execute("""
@@ -944,7 +948,7 @@ def choose_task(uid, chat, task_id):
             limit = DAILY_TASK_LIMITS.get(plan, 1)
 
             if used >= limit:
-                send(chat, "Today's task limit has been reached.")
+                send(chat, daily_limit_message())
                 return
 
             cur.execute(
@@ -1036,12 +1040,32 @@ def submit_task_photo(message, uid, chat):
 
     clear_state(uid)
 
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                SELECT u.id,u.name,u.username,u.joined,u.vip_plan,
+                       COALESCE(SUM(d.amount),0) AS total_deposits
+                FROM users u LEFT JOIN deposits d
+                  ON d.user_id=u.id AND d.status IN ('approved','paid')
+                WHERE u.id=%s
+                GROUP BY u.id
+            """, (uid,))
+            proof_user = cur.fetchone()
+
+    proof_details = (
+        f"👤 User ID: {uid}\n"
+        f"👤 Telegram name: {proof_user['name'] or 'Not set'}\n"
+        f"🔹 Username: @{proof_user['username'] or 'not set'}\n"
+        f"📅 Registered: {proof_user['joined']:%d %b %Y}\n"
+        f"💳 Total deposits: ₦{int(proof_user['total_deposits'] or 0):,}\n"
+        f"💎 VIP plan: {VIP_PLANS.get(proof_user['vip_plan'], {}).get('name', proof_user['vip_plan'])}\n"
+        f"📋 Task ID: {submission['task_id']}"
+    )
     for admin_id in all_admin_ids():
         send_photo(
             admin_id,
             photo_id,
-            f"📥 TASK PROOF #{submission['id']}\n\n"
-            f"👤 User ID: {uid}\n\n📋 Task ID: {submission['task_id']}",
+            f"📥 TASK PROOF #{submission['id']}\n\n" + proof_details,
             inline([[
                 {"text": "✅ Approve", "callback_data": f"approve_{submission['id']}"},
                 {"text": "❌ Reject", "callback_data": f"reject_{submission['id']}"}
@@ -1148,6 +1172,7 @@ def start_payout(chat, uid):
         "━━━━━━━━━━━━━━━━━━\n\n"
         f"💰 Available balance: ₦{balance:,}\n\n"
         f"📌 Minimum payout: ₦{MIN_WITHDRAWAL:,}\n\n"
+        f"📌 Maximum payout per request: ₦{MAX_WITHDRAWAL:,}\n\n"
         "Enter the amount you want to withdraw.\n\n"
         "Send /cancel to stop."
     )
@@ -1202,6 +1227,7 @@ def submit_payout(uid, chat, method):
 
         if (
             amount < MIN_WITHDRAWAL
+            or amount > MAX_WITHDRAWAL
             or len(name.strip()) < 2
             or not number.isdigit()
             or len(number) < 8
@@ -1341,28 +1367,58 @@ def get_setting(key, default="0"):
 
 def bonus_status(uid):
     bonus = int(get_setting("daily_bonus", "0"))
-
     if bonus <= 0:
         return "🎁 Daily bonus: currently unavailable."
 
+    day_start, next_day = nigeria_day_bounds_utc()
     with db() as conn:
         with conn.cursor() as cur:
             cur.execute("""
-                SELECT created FROM transactions
+                SELECT id FROM transactions
                 WHERE user_id=%s AND kind='daily_bonus'
+                  AND created >= %s AND created < %s
                 ORDER BY created DESC LIMIT 1
-            """, (uid,))
-            last = cur.fetchone()
+            """, (uid, day_start, next_day))
+            claimed = cur.fetchone()
 
-    if last:
-        next_time = last["created"] + timedelta(hours=24)
-        if datetime.utcnow() < next_time:
-            return f"🎁 Next bonus available: {next_time:%d %b %Y, %H:%M} UTC."
-
+    if claimed:
+        remaining = seconds_until_nigeria_midnight()
+        hours, remainder = divmod(remaining, 3600)
+        minutes, seconds = divmod(remainder, 60)
+        return ("🎁 You have already claimed today's bonus.\n\n"
+                f"⏳ Next bonus in: {hours:02d}:{minutes:02d}:{seconds:02d} "
+                "(HH:MM:SS).\n\nResets at 12:00 AM Nigeria time.")
     return "🎁 Your daily bonus is ready to claim!"
 
 
+def send_bonus_status(chat, uid):
+    """Send a status and refresh its visible countdown once per second for 60s."""
+    status = bonus_status(uid)
+    result = send(chat, status)
+    if "Next bonus in:" not in status or not result.get("ok"):
+        return
+    message_id = result.get("result", {}).get("message_id")
+    if not message_id:
+        return
+
+    def countdown():
+        for _ in range(60):
+            time.sleep(1)
+            remaining = seconds_until_nigeria_midnight()
+            hours, remainder = divmod(remaining, 3600)
+            minutes, seconds = divmod(remainder, 60)
+            text = ("🎁 You have already claimed today's bonus.\n\n"
+                    f"⏳ Next bonus in: {hours:02d}:{minutes:02d}:{seconds:02d} "
+                    "(HH:MM:SS).\n\nResets at 12:00 AM Nigeria time.")
+            api("editMessageText", {"chat_id": chat, "message_id": message_id, "text": text})
+
+    from threading import Thread
+    Thread(target=countdown, daemon=True, name=f"bonus-clock-{uid}").start()
+
+
 def claim_bonus(chat, uid):
+    already_claimed = False
+    bonus = 0
     with db() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT id FROM users WHERE id=%s FOR UPDATE", (uid,))
@@ -1378,24 +1434,27 @@ def claim_bonus(chat, uid):
                 send(chat, "🎁 No daily bonus is currently available.")
                 return
 
+            day_start, next_day = nigeria_day_bounds_utc()
             cur.execute("""
-                SELECT created FROM transactions
+                SELECT id FROM transactions
                 WHERE user_id=%s AND kind='daily_bonus'
+                  AND created >= %s AND created < %s
                 ORDER BY created DESC LIMIT 1
-            """, (uid,))
-            last = cur.fetchone()
+            """, (uid, day_start, next_day))
+            already_claimed = cur.fetchone() is not None
 
-            if last and last["created"] + timedelta(hours=24) > datetime.utcnow():
-                send(chat, bonus_status(uid))
-                return
+            if not already_claimed:
+                cur.execute(
+                    "UPDATE users SET balance=balance+%s WHERE id=%s",
+                    (bonus, uid)
+                )
+                add_transaction(cur, uid, "daily_bonus", bonus, "Admin-funded daily bonus")
 
-            cur.execute(
-                "UPDATE users SET balance=balance+%s WHERE id=%s",
-                (bonus, uid)
-            )
-            add_transaction(cur, uid, "daily_bonus", bonus, "Admin-funded daily bonus")
-
-    send(chat, f"🎁 Daily bonus claimed: ₦{bonus:,}")
+    if already_claimed:
+        send_bonus_status(chat, uid)
+    else:
+        send(chat, f"🎁 Daily bonus claimed: ₦{bonus:,}")
+        send_bonus_status(chat, uid)
 
 
 # =========================================================
@@ -1459,6 +1518,16 @@ def admin_callback(data, chat, uid):
         return
 
     try:
+        if data.startswith("usersearch_"):
+            if data == "usersearch_home":
+                send(chat, "🛠 Admin panel", admin_keyboard())
+                return
+            page_text = data.split("_", 1)[1]
+            if not page_text.isdigit():
+                return
+            show_user_search(chat, int(page_text))
+            return
+
         if data.startswith("approve_"):
             sid = int(data.split("_", 1)[1])
 
@@ -1957,6 +2026,47 @@ def handle_admin_state(message):
     return True
 
 
+def show_user_search(chat, page=0):
+    page = max(0, int(page))
+    per_page = 3
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) AS n FROM users")
+            total = int(cur.fetchone()["n"])
+            cur.execute("""
+                SELECT id,name,username,balance,vip_plan,joined
+                FROM users ORDER BY joined DESC,id DESC
+                LIMIT %s OFFSET %s
+            """, (per_page, page * per_page))
+            users = cur.fetchall()
+
+    if not users:
+        send(chat, "🔎 No users found on this page.")
+        return
+
+    lines = ["🔎 𝗨𝗦𝗘𝗥 𝗦𝗘𝗔𝗥𝗖𝗛", "━━━━━━━━━━━━━━━━━━",
+             f"Users: {total}  |  Page {page + 1}"]
+    for user in users:
+        plan_key = user["vip_plan"] or "free"
+        plan_name = VIP_PLANS.get(plan_key, {}).get("name", plan_key.upper())
+        lines.append(
+            f"\n🆔 ID: {user['id']}\n"
+            f"👤 Telegram name: {user['name'] or 'Not set'}\n"
+            f"🔹 Username: @{user['username'] or 'not set'}\n"
+            f"💎 Plan: {plan_name}\n"
+            f"💰 Balance: ₦{int(user['balance'] or 0):,}\n"
+            f"📅 Registered: {user['joined']:%d %b %Y}"
+        )
+    nav = []
+    if page > 0:
+        nav.append({"text": "⬅️ Previous", "callback_data": f"usersearch_{page-1}"})
+    if (page + 1) * per_page < total:
+        nav.append({"text": "Next ➡️", "callback_data": f"usersearch_{page+1}"})
+    rows = [nav] if nav else []
+    rows.append([{"text": "🏠 Admin panel", "callback_data": "usersearch_home"}])
+    send(chat, "\n".join(lines), inline(rows))
+
+
 # =========================================================
 # ADMIN MENU
 # =========================================================
@@ -2004,9 +2114,13 @@ def handle_admin_text(message):
         with db() as conn:
             with conn.cursor() as cur:
                 cur.execute("""
-                    SELECT s.id,s.user_id,s.photo_id,t.title
+                    SELECT s.id,s.user_id,s.photo_id,t.title,
+                           u.name,u.username,u.joined,u.vip_plan,
+                           COALESCE((SELECT SUM(d.amount) FROM deposits d
+                                     WHERE d.user_id=u.id AND d.status IN ('approved','paid')),0) AS total_deposits
                     FROM task_submissions s
                     JOIN tasks t ON t.id=s.task_id
+                    JOIN users u ON u.id=s.user_id
                     WHERE s.status='pending' ORDER BY s.id
                 """)
                 rows = cur.fetchall()
@@ -2018,7 +2132,13 @@ def handle_admin_text(message):
         for row in rows:
             send_photo(
                 chat, row["photo_id"],
-                f"📥 Proof #{row['id']}\n\n👤 User: {row['user_id']}\n\n📋 Task: {row['title']}",
+                f"📥 Proof #{row['id']}\n\n👤 User ID: {row['user_id']}\n"
+                f"👤 Telegram name: {row['name'] or 'Not set'}\n"
+                f"🔹 Username: @{row['username'] or 'not set'}\n"
+                f"📅 Registered: {row['joined']:%d %b %Y}\n"
+                f"💳 Total deposits: ₦{int(row['total_deposits'] or 0):,}\n"
+                f"💎 VIP plan: {VIP_PLANS.get(row['vip_plan'], {}).get('name', row['vip_plan'])}\n"
+                f"📋 Task: {row['title']}",
                 inline([[
                     {"text": "✅ Approve", "callback_data": f"approve_{row['id']}"},
                     {"text": "❌ Reject", "callback_data": f"reject_{row['id']}"}
@@ -2100,25 +2220,8 @@ def handle_admin_text(message):
             admin_keyboard()
         )
 
-    elif text == "👥 Users":
-        with db() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT COUNT(*) AS n FROM users")
-                count = cur.fetchone()["n"]
-                cur.execute("""
-                    SELECT id,name,username,balance FROM users
-                    ORDER BY joined DESC LIMIT 10
-                """)
-                recent = cur.fetchall()
-
-        lines = ["👥 𝗨𝗦𝗘𝗥𝗦", "━━━━━━━━━━━━━━━━━━", f"Total registered users: {count}", "", "Recent users:"]
-        for user in recent:
-            lines.append(
-                f"\n🆔 {user['id']}\n👤 {user['name']}\n"
-                f"🔹 @{user['username'] or 'not set'}\n"
-                f"💰 Balance: ₦{user['balance']:,}"
-            )
-        send(chat, "\n".join(lines))
+    elif text == "🔎 User Search":
+        show_user_search(chat, 0)
 
     elif text == "🎁 Set Daily Bonus":
         set_state(uid, "admin_bonus")
@@ -2268,8 +2371,8 @@ def handle_user_state(message, state):
         amount = parse_amount(text)
         user = get_user(uid)
 
-        if amount is None or amount < MIN_WITHDRAWAL:
-            send(chat, f"Minimum payout is ₦{MIN_WITHDRAWAL:,}. Enter a valid amount.")
+        if amount is None or amount < MIN_WITHDRAWAL or amount > MAX_WITHDRAWAL:
+            send(chat, f"Enter an amount between ₦{MIN_WITHDRAWAL:,} and ₦{MAX_WITHDRAWAL:,} per withdrawal.")
             return
 
         if not user or amount > int(user["balance"]):
@@ -2638,7 +2741,7 @@ def handle_text(message):
     admin_menu_items = {
         "➕ Add Task", "➖ Remove Task", "📥 Pending Proofs",
         "💳 Pending Deposits", "💸 Pending Payouts", "📊 Dashboard",
-        "👥 Users", "🎁 Set Daily Bonus", "👤 Add Admin",
+        "🔎 User Search", "🎁 Set Daily Bonus", "👤 Add Admin",
         "➖ Remove Admin", "🎁 Referral Bonus", "📣 Broadcast",
         "🏠 Home"
     }
@@ -2728,13 +2831,13 @@ def handle_text(message):
             "━━━━━━━━━━━━━━━━━━\n\n"
             f"🏦 Saved method: {user['payout_method'] or 'Not set'}\n\n"
             f"👤 Account name: {user['account_name'] or 'Not set'}\n\n"
-            f"🔢 Account number: {user['account_number'] or 'Not set'}\n\n"
-            f"{bonus_status(uid)}",
+            f"🔢 Account number: {user['account_number'] or 'Not set'}",
             inline([
                 [{"text": "✏️ Edit payout details", "callback_data": "edit_payout"}],
                 [{"text": "⬅️ Back", "callback_data": "back_home"}]
             ])
         )
+        send_bonus_status(chat, uid)
 
     elif text == "🆘 Support":
         set_state(uid, "support")
