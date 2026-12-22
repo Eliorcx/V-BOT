@@ -1,5 +1,6 @@
 
 import os
+import json
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -91,6 +92,7 @@ DAILY_TASK_LIMITS = {
 }
 
 TASK_REWARD = 14
+REFERRAL_REWARD = 200
 MIN_WITHDRAWAL = 500
 MAX_WITHDRAWAL = 15000
 NIGERIA_TZ = ZoneInfo("Africa/Lagos")
@@ -211,7 +213,23 @@ def init_db():
         title TEXT NOT NULL,
         description TEXT NOT NULL,
         link TEXT NOT NULL DEFAULT '',
+        reward BIGINT NOT NULL DEFAULT 14,
         active BOOLEAN NOT NULL DEFAULT TRUE,
+        created TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS daily_task_assignments (
+        user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        task_date DATE NOT NULL,
+        task_id INTEGER NOT NULL REFERENCES tasks(id),
+        created TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY(user_id,task_date)
+    );
+
+    CREATE TABLE IF NOT EXISTS referral_rewards (
+        referred_user_id BIGINT PRIMARY KEY REFERENCES users(id),
+        referrer_id BIGINT NOT NULL REFERENCES users(id),
+        amount BIGINT NOT NULL DEFAULT 200,
         created TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
     );
 
@@ -302,6 +320,7 @@ def init_db():
     ALTER TABLE users ADD COLUMN IF NOT EXISTS account_name TEXT NOT NULL DEFAULT '';
     ALTER TABLE users ADD COLUMN IF NOT EXISTS account_number TEXT NOT NULL DEFAULT '';
 
+    ALTER TABLE tasks ADD COLUMN IF NOT EXISTS reward BIGINT NOT NULL DEFAULT 14;
     ALTER TABLE task_submissions ADD COLUMN IF NOT EXISTS reason TEXT;
     ALTER TABLE task_submissions ADD COLUMN IF NOT EXISTS processed TIMESTAMP;
     ALTER TABLE task_submissions ALTER COLUMN reward SET DEFAULT 14;
@@ -320,8 +339,9 @@ def init_db():
     INSERT INTO settings(key,value)
     VALUES
         ('daily_bonus','0'),
-        ('referral_bonus','0')
+        ('referral_bonus','200')
     ON CONFLICT(key) DO NOTHING;
+    UPDATE settings SET value='200' WHERE key='referral_bonus';
     """
 
     with db() as conn:
@@ -544,6 +564,7 @@ def add_transaction(cur, uid, kind, amount, note):
 def register(tg_user, start_arg=""):
     uid = tg_user["id"]
     referrer = None
+    new_referrer = None
 
     if start_arg.startswith("ref_"):
         try:
@@ -574,6 +595,8 @@ def register(tg_user, start_arg=""):
                     tg_user.get("username", ""),
                     referrer if valid_ref else None
                 ))
+                if valid_ref:
+                    new_referrer = referrer
             else:
                 cur.execute("""
                     UPDATE users
@@ -584,6 +607,15 @@ def register(tg_user, start_arg=""):
                     tg_user.get("username", ""),
                     uid
                 ))
+
+    if new_referrer:
+        send(
+            new_referrer,
+            "🎉 New referral joined!\n\n"
+            f"A new user joined using your invite link (ID: {uid}).\n\n"
+            "🎁 Your ₦200 referral reward will be credited automatically "
+            "once this user purchases a VIP plan."
+        )
 
 
 def missing_channels(uid):
@@ -771,8 +803,7 @@ def show_vips(chat):
             f"💳 Price: ₦{plan['price']:,}\n\n"
             f"⏳ Duration: {plan['days']} days\n\n"
             f"📝 Tasks per day: {limit}\n\n"
-            f"💵 Possible approved-task rewards: up to "
-            f"₦{limit * TASK_REWARD:,}/day\n\n"
+            "💰 Each task displays its own reward before you submit proof.\n\n"
             f"⭐ {plan['perks']}"
         )
         rows.append([{
@@ -795,6 +826,7 @@ def buy_plan(chat, uid, key):
         send(chat, "Please choose a valid VIP plan.")
         return
 
+    referral_credit_to = None
     with db() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -847,6 +879,33 @@ def buy_plan(chat, uid, key):
                 f"{plan['name']} membership for {plan['days']} days"
             )
 
+            if user.get("referrer"):
+                cur.execute("""
+                    INSERT INTO referral_rewards(referred_user_id,referrer_id,amount)
+                    VALUES(%s,%s,%s)
+                    ON CONFLICT(referred_user_id) DO NOTHING
+                    RETURNING referrer_id
+                """, (uid, user["referrer"], REFERRAL_REWARD))
+                rewarded = cur.fetchone()
+                if rewarded:
+                    referral_credit_to = rewarded["referrer_id"]
+                    cur.execute(
+                        "UPDATE users SET balance=balance+%s WHERE id=%s",
+                        (REFERRAL_REWARD, referral_credit_to)
+                    )
+                    add_transaction(
+                        cur, referral_credit_to, "referral_bonus", REFERRAL_REWARD,
+                        f"Referral reward: user {uid} purchased {plan['name']}"
+                    )
+
+    if referral_credit_to:
+        send(
+            referral_credit_to,
+            "🎉 𝗥𝗘𝗙𝗘𝗥𝗥𝗔𝗟 𝗥𝗘𝗪𝗔𝗥𝗗 𝗖𝗥𝗘𝗗𝗜𝗧𝗘𝗗\n\n"
+            f"Your referral (user ID: {uid}) purchased {plan['name']}.\n\n"
+            "₦200 has been added to your balance."
+        )
+
     send(
         chat,
         "🎉 𝗩𝗜𝗣 𝗔𝗖𝗧𝗜𝗩𝗔𝗧𝗘𝗗\n"
@@ -871,7 +930,6 @@ def task_usage(cur, uid):
         FROM task_submissions
         WHERE user_id=%s
           AND created >= %s AND created < %s
-          AND status IN ('awaiting_photo','pending','approved')
     """, (uid, day_start, next_day))
     return cur.fetchone()["n"]
 
@@ -887,7 +945,6 @@ def show_tasks(chat, uid):
         with conn.cursor() as cur:
             cur.execute("SELECT * FROM users WHERE id=%s", (uid,))
             user = cur.fetchone()
-
             if not user:
                 send(chat, "Account not found.")
                 return
@@ -895,111 +952,166 @@ def show_tasks(chat, uid):
             used = task_usage(cur, uid)
             plan = user["vip_plan"] if active_vip(user) else "free"
             limit = DAILY_TASK_LIMITS.get(plan, 1)
-
             if used >= limit:
                 send(chat, daily_limit_message())
                 return
 
             cur.execute("""
-                SELECT t.*
+                SELECT t.id,t.title
                 FROM tasks t
                 WHERE t.active=TRUE
-                AND NOT EXISTS (
+                  AND NOT EXISTS (
                     SELECT 1 FROM task_submissions s
                     WHERE s.task_id=t.id AND s.user_id=%s
-                    AND s.status IN ('awaiting_photo','pending','approved')
-                )
+                  )
                 ORDER BY t.id
             """, (uid,))
-            tasks = cur.fetchall()
+            available = cur.fetchall()
+
+            if plan == "free":
+                today = datetime.now(NIGERIA_TZ).date()
+                cur.execute("""
+                    SELECT a.task_id AS id,t.title
+                    FROM daily_task_assignments a
+                    JOIN tasks t ON t.id=a.task_id AND t.active=TRUE
+                    WHERE a.user_id=%s AND a.task_date=%s
+                      AND NOT EXISTS (
+                        SELECT 1 FROM task_submissions s
+                        WHERE s.user_id=a.user_id AND s.task_id=a.task_id
+                          )
+                """, (uid, today))
+                assigned = cur.fetchone()
+                if not assigned and available:
+                    import random
+                    selected = random.choice(available)
+                    cur.execute("""
+                        INSERT INTO daily_task_assignments(user_id,task_date,task_id)
+                        VALUES(%s,%s,%s)
+                        ON CONFLICT(user_id,task_date)
+                        DO UPDATE SET task_id=EXCLUDED.task_id
+                    """, (uid, today, selected["id"]))
+                    assigned = selected
+                tasks = [assigned] if assigned else []
+            else:
+                tasks = available
 
     if not tasks:
-        send(chat, "📋 No new tasks are available right now.")
+        send(chat, "No task is available right now.")
         return
 
-    send(chat, "📋 𝗔𝗩𝗔𝗜𝗟𝗔𝗕𝗟𝗘 𝗧𝗔𝗦𝗞𝗦\n\nSelect a task:")
-
-    for task in tasks:
-        send(
-            chat,
-            f"📌 {task['title']}\n\n{task['description']}\n\n"
-            f"🔗 {task['link'] or 'No link'}",
-            inline([[
-                {"text": "📸 Submit proof", "callback_data": f"task_{task['id']}"}
-            ]])
-        )
+    rows = [[{
+        "text": task["title"][:60],
+        "callback_data": f"task_{task['id']}"
+    }] for task in tasks]
+    send(chat, "📋 𝗔𝗩𝗔𝗜𝗟𝗔𝗕𝗟𝗘 𝗧𝗔𝗦𝗞𝗦\n\nTap a task name to view its instructions:", inline(rows))
 
 
 def choose_task(uid, chat, task_id):
+    """Show a task's details; do not create a submission until proof is requested."""
     with db() as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                "SELECT * FROM users WHERE id=%s FOR UPDATE",
-                (uid,)
-            )
+            cur.execute("SELECT * FROM users WHERE id=%s", (uid,))
             user = cur.fetchone()
-
             if not user:
                 send(chat, "Account not found.")
                 return
 
             used = task_usage(cur, uid)
             plan = user["vip_plan"] if active_vip(user) else "free"
-            limit = DAILY_TASK_LIMITS.get(plan, 1)
-
-            if used >= limit:
+            if used >= DAILY_TASK_LIMITS.get(plan, 1):
                 send(chat, daily_limit_message())
                 return
-
-            cur.execute(
-                "SELECT id FROM tasks WHERE id=%s AND active=TRUE",
-                (task_id,)
-            )
-            if not cur.fetchone():
-                send(chat, "This task is unavailable.")
-                return
+            if plan == "free":
+                cur.execute("""
+                    SELECT task_id FROM daily_task_assignments
+                    WHERE user_id=%s AND task_date=%s AND task_id=%s
+                """, (uid, datetime.now(NIGERIA_TZ).date(), task_id))
+                if not cur.fetchone():
+                    send(chat, "This is not your task selected for today. Please open Tasks again.")
+                    return
 
             cur.execute("""
-                SELECT id,status
-                FROM task_submissions
-                WHERE user_id=%s AND task_id=%s
-                ORDER BY id DESC LIMIT 1
-            """, (uid, task_id))
-            previous = cur.fetchone()
+                SELECT t.id,t.title,t.description,t.link,t.reward
+                FROM tasks t
+                WHERE t.id=%s AND t.active=TRUE
+                  AND NOT EXISTS (
+                    SELECT 1 FROM task_submissions s
+                    WHERE s.user_id=%s AND s.task_id=t.id
+                  )
+            """, (task_id, uid))
+            task = cur.fetchone()
 
-            if previous and previous["status"] in (
-                "awaiting_photo", "pending", "approved"
-            ):
-                send(chat, "You already have a submission for this task.")
+    if not task:
+        send(chat, "This task is no longer available. Please open Tasks again.")
+        return
+
+    link_text = task["link"] or "No link provided"
+    send(
+        chat,
+        "📝 𝗧𝗔𝗦𝗞 𝗗𝗘𝗧𝗔𝗜𝗟𝗦\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        f"📄 Description:\n{task['description']}\n\n"
+        f"🔗 Task link: {link_text}\n\n"
+        f"💰 Reward: ₦{int(task['reward'] or TASK_REWARD):,}",
+        inline([[{"text": "📸 Submit Screenshot", "callback_data": f"submit_task_{task_id}"}]])
+    )
+
+
+def start_task_submission(uid, chat, task_id):
+    with db() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM users WHERE id=%s FOR UPDATE", (uid,))
+            user = cur.fetchone()
+            if not user:
+                send(chat, "Account not found.")
                 return
 
-            # A user should only have one unfinished photo request at a time.
+            used = task_usage(cur, uid)
+            plan = user["vip_plan"] if active_vip(user) else "free"
+            if used >= DAILY_TASK_LIMITS.get(plan, 1):
+                send(chat, daily_limit_message())
+                return
+            if plan == "free":
+                cur.execute("""
+                    SELECT task_id FROM daily_task_assignments
+                    WHERE user_id=%s AND task_date=%s AND task_id=%s
+                """, (uid, datetime.now(NIGERIA_TZ).date(), task_id))
+                if not cur.fetchone():
+                    send(chat, "This is not your task selected for today. Please open Tasks again.")
+                    return
+
+            cur.execute("""
+                SELECT id,reward FROM tasks
+                WHERE id=%s AND active=TRUE
+                  AND NOT EXISTS (
+                    SELECT 1 FROM task_submissions s
+                    WHERE s.user_id=%s AND s.task_id=tasks.id
+                  )
+            """, (task_id, uid))
+            task = cur.fetchone()
+            if not task:
+                send(chat, "This task is no longer available. Please choose another task.")
+                return
+
             cur.execute("""
                 SELECT id FROM task_submissions
-                WHERE user_id=%s AND status='awaiting_photo'
-                LIMIT 1
+                WHERE user_id=%s AND status='awaiting_photo' LIMIT 1
             """, (uid,))
             if cur.fetchone():
-                send(
-                    chat,
-                    "⚠️ You already have a task waiting for a screenshot. "
-                    "Please finish that submission first or send /cancel."
-                )
+                send(chat, "⚠️ You already have a task waiting for a screenshot. Please finish it first or send /cancel.")
                 return
 
             cur.execute("""
                 INSERT INTO task_submissions(user_id,task_id,reward,status)
-                VALUES(%s,%s,%s,'awaiting_photo')
-                RETURNING id
-            """, (uid, task_id, TASK_REWARD))
+                VALUES(%s,%s,%s,'awaiting_photo') RETURNING id
+            """, (uid, task_id, int(task["reward"] or TASK_REWARD)))
             submission_id = cur.fetchone()["id"]
 
     set_state(uid, "task_photo", submission_id)
     send(
         chat,
-        "📝 Complete the task by following its instructions.\n\n"
-        "📸 Send your screenshot here when finished.\n\n"
-        "Your reward is credited only after proof approval.\n\n"
+        "📸 Send your screenshot for this task now.\n\n"
+        "Your reward is credited only after admin approval.\n\n"
         "Send /cancel to stop."
     )
 
@@ -1704,6 +1816,7 @@ ADMIN_TEXT_STATES = {
     "admin_add_task_name",
     "admin_add_task_description",
     "admin_add_task_link",
+    "admin_add_task_reward",
     "admin_bonus",
     "admin_broadcast",
     "admin_add_admin",
@@ -1871,7 +1984,7 @@ def handle_admin_state(message):
             return True
 
         set_state(uid, "admin_add_task_description", text)
-        send(chat, "📝 Step 2 of 3\n\nEnter the task description.")
+        send(chat, "📝 Step 2 of 4\n\nEnter the task description.")
         return True
 
     elif kind == "admin_add_task_description":
@@ -1879,10 +1992,12 @@ def handle_admin_state(message):
             send(chat, "Enter a longer task description.")
             return True
 
-        set_state(uid, "admin_add_task_link", state["data"] + "\n" + text)
+        set_state(uid, "admin_add_task_link", json.dumps({
+            "title": state["data"], "description": text
+        }))
         send(
             chat,
-            "🔗 Step 3 of 3\n\nEnter the task link.\n\n"
+            "🔗 Step 3 of 4\n\nEnter the task link.\n\n"
             "If there is no link, send a single dash: -"
         )
         return True
@@ -1892,24 +2007,45 @@ def handle_admin_state(message):
             send(chat, "Enter a task link or send -.")
             return True
 
-        parts = state["data"].split("\n", 1)
-        if len(parts) != 2:
+        try:
+            draft = json.loads(state["data"])
+            title = draft["title"]
+            description = draft["description"]
+        except (ValueError, TypeError, KeyError):
             clear_state(uid)
             send(chat, "Task details were incomplete. Start Add Task again.")
             return True
 
-        title, description = parts
         link = "" if text == "-" else text
+        set_state(uid, "admin_add_task_reward", json.dumps({
+            "title": title, "description": description, "link": link
+        }))
+        send(chat, "💰 Step 4 of 4\n\nEnter the reward for this task in naira. Numbers only.")
+        return True
 
+    elif kind == "admin_add_task_reward":
+        reward = parse_amount(text)
+        if reward is None or reward <= 0:
+            send(chat, "Enter a valid task reward greater than ₦0.")
+            return True
+
+        try:
+            draft = json.loads(state["data"])
+            title = draft["title"]
+            description = draft["description"]
+            link = draft["link"]
+        except (ValueError, TypeError, KeyError):
+            clear_state(uid)
+            send(chat, "Task details were incomplete. Start Add Task again.")
+            return True
         with db() as conn:
             with conn.cursor() as cur:
                 cur.execute("""
-                    INSERT INTO tasks(title,description,link)
-                    VALUES(%s,%s,%s) RETURNING id
-                """, (title, description, link))
+                    INSERT INTO tasks(title,description,link,reward)
+                    VALUES(%s,%s,%s,%s) RETURNING id
+                """, (title, description, link, reward))
                 task_id = cur.fetchone()["id"]
-
-        send(chat, f"✅ Task added successfully.\n\nTask ID: {task_id}\n\nName: {title}")
+        send(chat, f"✅ Task added successfully.\n\nTask ID: {task_id}\nName: {title}\nReward: ₦{reward:,}")
 
     elif kind == "admin_bonus":
         amount = parse_amount(text)
@@ -2085,7 +2221,7 @@ def handle_admin_text(message):
             chat,
             "➕ 𝗔𝗗𝗗 𝗧𝗔𝗦𝗞\n"
             "━━━━━━━━━━━━━━━━━━\n\n"
-            "Step 1 of 3\n\n"
+            "Step 1 of 4\n\n"
             "Enter the task name.\n\n"
             "Send /cancel to stop."
         )
@@ -2254,14 +2390,11 @@ def handle_admin_text(message):
         )
 
     elif text == "🎁 Referral Bonus":
-        current = int(get_setting("referral_bonus", "0"))
-        set_state(uid, "admin_referral_bonus")
         send(
             chat,
             "🎁 𝗥𝗘𝗙𝗘𝗥𝗥𝗔𝗟 𝗕𝗢𝗡𝗨𝗦\n\n"
-            f"Current setting: ₦{current:,}\n\n"
-            "Enter the new referral bonus amount.\n"
-            "Send 0 to disable."
+            "Fixed referral reward: ₦200.\n\n"
+            "It is credited to the referrer only after the invited user purchases a VIP plan."
         )
 
     elif text == "📣 Broadcast":
@@ -2503,8 +2636,7 @@ def handle_callback(query):
             f"💳 Price: ₦{plan['price']:,}\n\n"
             f"⏳ Duration: {plan['days']} days\n\n"
             f"📝 Writing tasks per day: {limit}\n\n"
-            f"💵 Possible daily task rewards: up to ₦{limit * TASK_REWARD:,} "
-            "if all tasks are completed and approved.\n\n"
+            "💰 Each task has its own reward, shown before screenshot submission.\n\n"
             f"⭐ Benefits: {plan['perks']}\n\n"
             "Task rewards require valid completion and approval.",
             inline([
@@ -2521,6 +2653,16 @@ def handle_callback(query):
     if data.startswith("buy_"):
         if user_allowed(uid, chat):
             buy_plan(chat, uid, data[4:])
+        return
+
+    if data.startswith("submit_task_"):
+        if not user_allowed(uid, chat):
+            return
+        try:
+            task_id = int(data.rsplit("_", 1)[1])
+        except ValueError:
+            return
+        start_task_submission(uid, chat, task_id)
         return
 
     if data.startswith("task_"):
@@ -2811,7 +2953,7 @@ def handle_text(message):
                 )
                 count = cur.fetchone()["n"]
 
-        referral_bonus = int(get_setting("referral_bonus", "0"))
+        referral_bonus = REFERRAL_REWARD
 
         send(
             chat,
@@ -2819,7 +2961,8 @@ def handle_text(message):
             "━━━━━━━━━━━━━━━━━━\n\n"
             f"🔗 Your invite link:\nhttps://t.me/{bot_username}?start=ref_{uid}\n\n"
             f"🎉 Invited users: {count}\n\n"
-            f"🎁 Current referral bonus setting: ₦{referral_bonus:,}\n\n"
+            f"🎁 Referral reward: ₦{referral_bonus:,}\n\n"
+            "The reward is credited only after your invited user purchases a VIP plan.\n\n"
             "Share your link with new users."
         )
 
